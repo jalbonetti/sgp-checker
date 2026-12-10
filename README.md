@@ -1,6 +1,6 @@
 # Same Team Checker
 
-Interactive tool for checking historical co-occurrence of player props on the same team. Supports **NBA**, **WNBA**, **NHL** and **MLB**. Built for embedding in Webflow via GitHub + jsDelivr CDN.
+Interactive tool for checking historical co-occurrence of player props on the same team. Supports **MLB**, **NBA**, **NCAAF**, **NFL**, **NHL** and **WNBA**. Built for embedding in Webflow via GitHub + jsDelivr CDN.
 
 ## What It Does
 
@@ -16,6 +16,25 @@ Users select a sport tab, pick a team playing today, then build up to 10 conditi
 - "Evan Bouchard — Shots on Goal ≥ 4"
 
 The tool queries game logs from Supabase and reports how often ALL conditions were met together, both for the full season and last 30 days.
+
+## Prices and multi-team slips
+
+After **Check**, a **Prices** panel shows each leg's matched line and best price with its book, then
+every book's legs-multiplied price (books covering every priced leg are ranked; the best is highlighted).
+Prices come from the `<Sport>PlayerPropOdds` base tables (`BaseballBatterPropOdds` for MLB), one filtered
+read per check (`services/oddsService.js`, 3-minute cache). The multiplied price is **not** a book's SGP
+price: books reprice same-game parlays for correlation, so it is always labelled
+"Legs multiplied: the book's SGP price will differ".
+
+- `≥ N` prices as Over N − 0.5, `< N` as Under N − 0.5, Yes/No props as Yes/No.
+- Starts / Off Bench are priced on the prop alone (noted); Does Not Play is unpriced and marks the price partial.
+- Props with no market have `oddsProp: null` in their sport's `config.js` (NHL PP Goals and Hits, NFL Targets).
+- A line that isn't posted offers the nearest posted half-point lines as one-click swaps.
+
+**+ Add Another Team** builds a slip of up to 4 teams and 15 legs in one sport. Each team is checked as its
+own SGP; the slip summary shows each team's hit rate and best book, the slip's multiplied price at the best
+book covering every leg, and a "historical estimate" that is the product of the teams' hit rates (never a
+measured rate). Teams whose game has started are greyed out and left out of the slip numbers.
 
 ## Sport Visibility
 
@@ -158,7 +177,12 @@ count — she is only measured over games where *every* leg was possible.
 ### 2. Script Include
 
 ```html
-<script type="module" src="https://cdn.jsdelivr.net/gh/YOUR_USERNAME/sgp-checker@main/main.js"></script>
+<script defer src="https://cdn.jsdelivr.net/gh/jalbonetti/sgp-checker@main/dist/sgp.min.js"></script>
+```
+
+Rebuild the bundle with `build.cmd` (Windows) or `build.sh` before every push; the page loads `dist/sgp.min.js`, not the source modules.
+
+```
 ```
 
 ### 3. That's It

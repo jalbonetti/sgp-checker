@@ -25,24 +25,42 @@ import { runMLBParlayCheck } from './mlb/parlayEngine.js';
 // [FOOTBALL EDIT 1/6] one factory serves NFL + NCAAF
 import { makeFootballAdapter } from './football/adapter.js';
 
+// [PARLAY ODDS] per-book leg prices from the live <Sport>PlayerPropOdds tables
+import { priceGroup, summarizeLegs, targetLabel, fmtAmerican, BOOK_ORDER } from './services/oddsService.js';
+
 // ============================================================
 // STATE
 // ============================================================
 const state = {
     activeSport: null, // 'nba' | 'wnba' | 'nhl' | 'mlb' | 'nfl' | 'ncaaf'
     games: [],
-    selectedTeam: null,
-    roster: [],
-    conditions: [],
+    // [MULTI-TEAM SLIP] the slip is a list of team groups; each is checked as its own SGP.
+    // selectedTeam / roster / conditions / results / odds below are accessors onto the
+    // ACTIVE group (see defineProperty after this object), so the single-team code paths
+    // read and write the group being edited without change.
+    groups: [],
+    activeGroup: 0,
     nameMap: null,       // alias/name map (sport-specific)
     reverseNameMap: null, // reverse lookup
-    results: null,
     mlbLineups: [],      // MLB: cached lineups (sliced per team + game leg in fetchRoster)
     wnbaMatchupPlayers: [], // WNBA: slate + rosters in one table, cached once per load
     nbaMatchupPlayers: [],  // NBA: same pattern (BasketMatchupsPlayers)
     footballPlayers: [], // NFL/NCAAF: matchups-player rows, cached once per load  [FOOTBALL EDIT 2/6]
     openGroups: null,    // [COLLAPSIBLE DATES] Set of expanded date-section labels (null = default: first open)
 };
+
+// [MULTI-TEAM SLIP] limits (plan decision, Dec 6): 4 team groups and 15 legs per slip; 10 per group as before.
+const MAX_GROUPS = 4;
+const MAX_SLIP_LEGS = 15;
+function newGroup() { return { id: Date.now() + Math.random(), selectedTeam: null, roster: [], conditions: [], results: null, odds: null, oddsError: false }; }
+['selectedTeam', 'roster', 'conditions', 'results', 'odds'].forEach(k => Object.defineProperty(state, k, {
+    get() { const g = state.groups[state.activeGroup]; return g ? g[k] : (k === 'roster' || k === 'conditions' ? [] : null); },
+    set(v) { if (!state.groups[state.activeGroup]) { state.groups = [newGroup()]; state.activeGroup = 0; } state.groups[state.activeGroup][k] = v; },
+    enumerable: true,
+}));
+function resetSlip() { state.groups = [newGroup()]; state.activeGroup = 0; }
+resetSlip();
+function slipLegCount() { return state.groups.reduce((n, g) => n + g.conditions.length, 0); }
 
 const HOCKEY_INJURY_REGEX = /\s*\((DTD|Out|IR|LTIR)\)\s*$/;
 
@@ -748,8 +766,10 @@ function renderApp(root) {
 
     // Content sections
     const ts = document.createElement('div'); ts.id = 'stc-team-section'; root.appendChild(ts); renderTeamSelector(ts);
-    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-conditions-section' }));
-    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-results-section' }));
+    // [MULTI-TEAM SLIP] one block per team group (the active one holds #stc-conditions-section
+    // and #stc-results-section, as before), then the slip summary once there are 2+ groups.
+    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-groups-section' }));
+    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-slip-section' }));
 }
 
 // ============================================================
@@ -759,10 +779,7 @@ async function onSportTabClicked(sportId) {
     if (state.activeSport === sportId) return;
 
     state.activeSport = sportId;
-    state.selectedTeam = null;
-    state.conditions = [];
-    state.results = null;
-    state.roster = [];
+    resetSlip();                  // [MULTI-TEAM SLIP] a slip holds one sport
     state.games = [];
     state.nameMap = null;
     state.reverseNameMap = null;
@@ -780,9 +797,8 @@ async function onSportTabClicked(sportId) {
 
     // Show loading in content area
     const ts = document.getElementById('stc-team-section');
-    const cs = document.getElementById('stc-conditions-section');
-    const rs = document.getElementById('stc-results-section');
-    cs.innerHTML = ''; rs.innerHTML = '';
+    document.getElementById('stc-groups-section').innerHTML = '';
+    document.getElementById('stc-slip-section').innerHTML = '';
     ts.innerHTML = `<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Loading ${getAdapter().label}...</div></div>`;
 
     try {
@@ -800,7 +816,11 @@ async function onSportTabClicked(sportId) {
 function renderTeamSelector(c) {
     c.innerHTML = '';
     const adapter = getAdapter();
-    const lbl = document.createElement('div'); lbl.className = 'stc-section-label'; lbl.textContent = 'Select a Team'; c.appendChild(lbl);
+    const lbl = document.createElement('div'); lbl.className = 'stc-section-label';
+    lbl.textContent = state.groups.length > 1 ? `Select a Team — Team ${state.activeGroup + 1} of the slip` : 'Select a Team';
+    c.appendChild(lbl);
+    // [MULTI-TEAM SLIP] a team already in another group of the slip can't be picked again
+    const usedElsewhere = new Set(state.groups.filter((g, i) => i !== state.activeGroup && g.selectedTeam).map(g => g.selectedTeam));
 
     // MLB-style: one button per team-game entry (a doubleheader team appears twice, G1 / G2).
     // [FOOTBALL EDIT 5/6] Entries may carry an optional `group` (football: game
@@ -837,7 +857,8 @@ function renderTeamSelector(c) {
                 b.textContent = e.label;
                 b.title = e.title || (adapter.teamNames[e.code] + (e.gameNum ? ` (Game ${e.gameNum})` : ''));
                 if (state.selectedTeam === e.key) b.classList.add('active');
-                b.addEventListener('click', () => onTeamSelected(e.key));
+                if (usedElsewhere.has(e.key)) { b.classList.add('disabled', 'in-slip'); b.title += ' (already in the slip)'; }
+                else b.addEventListener('click', () => onTeamSelected(e.key));
                 dhGrid.appendChild(b);
             });
             c.appendChild(dhGrid);
@@ -857,6 +878,7 @@ function renderTeamSelector(c) {
         const btn = document.createElement('button'); btn.className = 'stc-team-btn'; btn.textContent = adapter.teamNames[a] || a;
         btn.title = adapter.matchupLabel ? adapter.matchupLabel(a) : adapter.teamNames[a];
         if (!tp.includes(a)) btn.classList.add('disabled');
+        else if (usedElsewhere.has(a)) { btn.classList.add('disabled', 'in-slip'); btn.title += ' (already in the slip)'; }
         else { if (state.selectedTeam === a) btn.classList.add('active'); btn.addEventListener('click', () => onTeamSelected(a)); }
         grid.appendChild(btn);
     });
@@ -868,9 +890,10 @@ function renderTeamSelector(c) {
 // ============================================================
 async function onTeamSelected(team) {
     const adapter = getAdapter();
-    state.selectedTeam = team; state.conditions = []; state.results = null;
+    state.selectedTeam = team; state.conditions = []; state.roster = []; state.results = null; state.odds = null;
     if (state.openGroups) state.openGroups = new Set();   // [COLLAPSIBLE DATES] collapse all on select
     renderTeamSelector(document.getElementById('stc-team-section'));
+    renderGroups();                                        // [MULTI-TEAM SLIP]
     const cs = document.getElementById('stc-conditions-section');
     if (adapter.usesGameEntries && cs.scrollIntoView) cs.scrollIntoView({ behavior: 'smooth', block: 'start' });
     const teamLabel = adapter.displayLabel ? adapter.displayLabel(team) : adapter.teamNames[team];
@@ -880,16 +903,17 @@ async function onTeamSelected(team) {
         state.roster = await adapter.fetchRoster(team);
         addCondition(); renderConditionsPanel(cs);
     } catch (e) { cs.innerHTML = '<div class="stc-error">Failed to load roster.</div>'; }
+    renderSlipSummary();
 }
 
 // ============================================================
 // CONDITION STATE
 // ============================================================
 function addCondition() {
-    if (state.conditions.length >= CONFIG.MAX_CONDITIONS) return;
+    if (state.conditions.length >= CONFIG.MAX_CONDITIONS || slipLegCount() >= MAX_SLIP_LEGS) return;
     state.conditions.push({ id: Date.now() + Math.random(), player: null, scope: 'all', propId: null, propDef: null, direction: null, value: null });
 }
-function removeCondition(id) { state.conditions = state.conditions.filter(c => c.id !== id); renderConditionsPanel(document.getElementById('stc-conditions-section')); }
+function removeCondition(id) { state.conditions = state.conditions.filter(c => c.id !== id); renderConditionsPanel(document.getElementById('stc-conditions-section')); renderSlipSummary(); }
 
 function getExistingScopeForPlayer(displayName, excludeId) {
     for (const c of state.conditions) {
@@ -945,10 +969,11 @@ function renderConditionsPanel(container) {
     const panel = document.createElement('div'); panel.className = 'stc-conditions-panel';
     const hdr = document.createElement('div'); hdr.className = 'stc-conditions-header';
     const selLabel = adapter.displayLabel ? adapter.displayLabel(state.selectedTeam) : adapter.teamNames[state.selectedTeam];
-    hdr.innerHTML = `<div class="stc-conditions-title">${selLabel} — Conditions</div><div class="stc-conditions-count">${state.conditions.length} / ${CONFIG.MAX_CONDITIONS}</div>`;
+    const multi = state.groups.length > 1;
+    hdr.innerHTML = `<div class="stc-conditions-title">${multi ? `Team ${state.activeGroup + 1}: ` : ''}${selLabel} — Conditions</div><div class="stc-conditions-count">${state.conditions.length} / ${CONFIG.MAX_CONDITIONS}${multi ? ` · slip ${slipLegCount()} / ${MAX_SLIP_LEGS}` : ''}</div>`;
     panel.appendChild(hdr);
     state.conditions.forEach((c, i) => panel.appendChild(renderConditionRow(c, i)));
-    if (state.conditions.length < CONFIG.MAX_CONDITIONS) {
+    if (state.conditions.length < CONFIG.MAX_CONDITIONS && slipLegCount() < MAX_SLIP_LEGS) {
         const addBtn = document.createElement('button'); addBtn.className = 'stc-btn stc-btn-add'; addBtn.textContent = '+ Add Condition';
         addBtn.addEventListener('click', () => { addCondition(); renderConditionsPanel(container); });
         panel.appendChild(addBtn);
@@ -957,8 +982,17 @@ function renderConditionsPanel(container) {
     const checkBtn = document.createElement('button'); checkBtn.className = 'stc-btn stc-btn-primary'; checkBtn.textContent = 'Check'; checkBtn.id = 'stc-check-btn';
     checkBtn.disabled = !validateConditions(); checkBtn.addEventListener('click', onCheckClicked); actions.appendChild(checkBtn);
     const resetBtn = document.createElement('button'); resetBtn.className = 'stc-btn stc-btn-secondary'; resetBtn.textContent = 'Reset All';
-    resetBtn.addEventListener('click', () => { state.conditions = []; state.results = null; addCondition(); renderConditionsPanel(container); document.getElementById('stc-results-section').innerHTML = ''; });
-    actions.appendChild(resetBtn); panel.appendChild(actions); container.appendChild(panel);
+    resetBtn.addEventListener('click', () => { state.conditions = []; state.results = null; state.odds = null; addCondition(); renderConditionsPanel(container); document.getElementById('stc-results-section').innerHTML = ''; renderSlipSummary(); });
+    actions.appendChild(resetBtn);
+    // [MULTI-TEAM SLIP] start another team group (each group keeps its own SGP hit rate)
+    if (state.groups.length < MAX_GROUPS && slipLegCount() < MAX_SLIP_LEGS) {
+        const addTeam = document.createElement('button'); addTeam.className = 'stc-btn stc-btn-secondary stc-btn-addteam';
+        addTeam.textContent = '+ Add Another Team';
+        addTeam.title = `Build a multi-team slip: up to ${MAX_GROUPS} teams and ${MAX_SLIP_LEGS} legs`;
+        addTeam.addEventListener('click', onAddTeamClicked);
+        actions.appendChild(addTeam);
+    }
+    panel.appendChild(actions); container.appendChild(panel);
 }
 
 function renderConditionRow(cond, index) {
@@ -1094,19 +1128,34 @@ async function onCheckClicked() {
     const btn = document.getElementById('stc-check-btn');
     btn.disabled = true; btn.textContent = 'Checking...';
     rs.innerHTML = `<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Analyzing game logs...</div></div>`;
+    const group = state.groups[state.activeGroup];
     try {
-        const results = await adapter.runCheck(state.conditions, state.selectedTeam);
-        state.results = results;
+        // [PARLAY ODDS] prices load alongside the backtest; an odds failure never blocks the hit rate
+        const [results, odds] = await Promise.all([
+            adapter.runCheck(state.conditions, state.selectedTeam),
+            priceActiveGroup(adapter).catch(e => { console.warn('Odds unavailable:', e); return null; }),
+        ]);
+        group.results = results; group.odds = odds; group.oddsError = !odds;
+        if (state.groups[state.activeGroup] !== group) return;   // user moved to another group mid-check
         if (results.error) rs.innerHTML = `<div class="stc-error">${results.error}</div>`;
-        else renderResults(rs, results);
+        else renderResults(rs, results, group, true);
     } catch (e) { console.error('Check error:', e); rs.innerHTML = '<div class="stc-error">An error occurred. Please try again.</div>'; }
-    finally { btn.disabled = false; btn.textContent = 'Check'; }
+    finally { btn.disabled = false; btn.textContent = 'Check'; renderSlipSummary(); }
+}
+
+// [PARLAY ODDS] hints that pick the group's team out of the odds rows (code + full name)
+function teamHintsFor(adapter, key) {
+    const code = adapter.id === 'mlb' ? String(key).split('|')[0] : key;
+    return [code, adapter.teamNames[code]].filter(Boolean);
+}
+function priceActiveGroup(adapter) {
+    return priceGroup(adapter.id, state.conditions, pd => !!pd && adapter.isBinaryProp(pd), teamHintsFor(adapter, state.selectedTeam));
 }
 
 // ============================================================
 // RESULTS (shared rendering for all sports)
 // ============================================================
-function renderResults(container, results) {
+function renderResults(container, results, group, editable) {
     container.innerHTML = '';
     // [FOOTBALL EDIT 6/6] the "recent" window label comes from the adapter
     // (football = "Last 5 Games"); every other sport keeps "Last 30 Days".
@@ -1134,7 +1183,7 @@ function renderResults(container, results) {
         const indiv = document.createElement('div'); indiv.className = 'stc-results-individual';
         const title = document.createElement('div'); title.className = 'stc-results-individual-title';
         title.innerHTML = '<span class="stc-chevron open">&#9654;</span> Individual Condition Breakdowns';
-        const body = document.createElement('div'); body.id = 'stc-individual-body';
+        const body = document.createElement('div'); body.className = 'stc-individual-body';
         const hRow = document.createElement('div'); hRow.className = 'stc-individual-row'; hRow.style.borderBottom = '2px solid var(--stc-border)';
         hRow.innerHTML = `<div class="stc-individual-label" style="font-weight:600;color:var(--stc-text-muted);font-size:11px;">CONDITION</div>
             <div class="stc-individual-values"><div class="stc-individual-season" style="font-weight:600;color:var(--stc-text-muted);font-size:11px;">SEASON</div>
@@ -1151,7 +1200,267 @@ function renderResults(container, results) {
         title.addEventListener('click', () => { const v = body.style.display !== 'none'; body.style.display = v ? 'none' : 'block'; title.querySelector('.stc-chevron').classList.toggle('open', !v); });
         indiv.appendChild(title); indiv.appendChild(body); w.appendChild(indiv);
     }
+    // [PARLAY ODDS]
+    if (group) w.appendChild(renderOddsPanel(group, editable));
     container.appendChild(w);
+}
+
+// ============================================================
+// [PARLAY ODDS] PRICES PANEL
+// ============================================================
+// Per leg: the matched line and the best price with its book. Per book: legs covered and the
+// legs-multiplied American price; only books posting every priced leg are ranked, best highlighted.
+// The multiplied price is never the book's SGP price (books reprice for correlation) and is
+// labelled that way everywhere it appears.
+const MULTIPLIED_NOTE = "Legs multiplied: the book's SGP price will differ";
+function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])); }
+
+function legDescription(cond) {
+    const adapter = getAdapter();
+    const name = cond.player?.cleanName || cond.player?.displayName || '';
+    if (cond.scope === 'dnp') return `<strong>${escHtml(name)}</strong> &mdash; Does Not Play`;
+    if (cond.propId === 'none' || !cond.propDef) return `<strong>${escHtml(name)}</strong> &mdash; plays`;
+    const scope = cond.scope === 'starts' ? 'Starts · ' : cond.scope === 'off_bench' ? 'Off Bench · ' : '';
+    const val = adapter.isBinaryProp(cond.propDef) ? (cond.direction === 'no' ? 'No' : 'Yes') : `${cond.direction === 'lt' ? '&lt;' : '≥'} ${cond.value}`;
+    return `<strong>${escHtml(name)}</strong> &mdash; ${scope}${escHtml(cond.propDef.label)} ${val}`;
+}
+
+function renderOddsPanel(group, editable) {
+    const box = document.createElement('div'); box.className = 'stc-odds';
+    const title = document.createElement('div'); title.className = 'stc-odds-title'; title.textContent = 'Prices';
+    box.appendChild(title);
+    if (group.oddsError || !group.odds) {
+        box.insertAdjacentHTML('beforeend', '<div class="stc-odds-empty">Odds are unavailable right now. The hit rate above is unaffected.</div>');
+        return box;
+    }
+    const o = group.odds;
+
+    // Per leg
+    const legsEl = document.createElement('div'); legsEl.className = 'stc-odds-legs';
+    o.legs.forEach(leg => {
+        const row = document.createElement('div'); row.className = `stc-odds-leg stc-odds-${leg.status}`;
+        let right = '';
+        if (leg.status === 'priced') {
+            right = `<div class="stc-odds-line">${escHtml(targetLabel(leg.target))}</div><div class="stc-odds-best">${fmtAmerican(leg.best.odds)} <span>${escHtml(leg.best.book)}</span></div>`;
+        } else if (leg.status === 'noline') {
+            right = `<div class="stc-odds-line">${escHtml(targetLabel(leg.target))}</div><div class="stc-odds-status">${escHtml(leg.note)}</div>`;
+        } else {
+            right = `<div class="stc-odds-status">${escHtml(leg.status === 'condition' ? leg.note : leg.status === 'dnp' ? 'Not priced' : 'No market')}</div>`;
+        }
+        row.innerHTML = `<div class="stc-odds-leg-label">${legDescription(leg.cond)}${leg.status === 'priced' && leg.note ? `<div class="stc-odds-note">${escHtml(leg.note)}</div>` : ''}${leg.status === 'dnp' ? `<div class="stc-odds-note">${escHtml(leg.note)}</div>` : ''}</div><div class="stc-odds-leg-right">${right}</div>`;
+        if (leg.status === 'noline' && leg.nearest.length) {
+            const sw = document.createElement('div'); sw.className = 'stc-odds-swap';
+            sw.appendChild(Object.assign(document.createElement('span'), { textContent: 'Posted nearby:' }));
+            leg.nearest.forEach(n => {
+                const b = document.createElement('button'); b.className = 'stc-odds-swap-btn'; b.textContent = n.label;
+                if (editable) {
+                    b.title = `Change this leg to ${leg.cond.direction === 'lt' ? '<' : '≥'} ${n.value} and check again`;
+                    b.addEventListener('click', () => { leg.cond.value = n.value; renderConditionsPanel(document.getElementById('stc-conditions-section')); onCheckClicked(); });
+                } else { b.disabled = true; }
+                sw.appendChild(b);
+            });
+            row.querySelector('.stc-odds-leg-label').appendChild(sw);
+        }
+        legsEl.appendChild(row);
+    });
+    box.appendChild(legsEl);
+
+    if (!o.pricedCount) {
+        box.insertAdjacentHTML('beforeend', '<div class="stc-odds-empty">No leg has a posted price at any book yet.</div>');
+        return box;
+    }
+    if (o.pricedCount < o.legCount) {
+        box.insertAdjacentHTML('beforeend', `<div class="stc-odds-partial">Partial price: ${o.pricedCount} of ${o.legCount} legs priced. Unpriced legs are left out of every price below.</div>`);
+    }
+
+    // Per book
+    box.appendChild(renderBookTable(o.books, o.pricedCount));
+    if (o.mixed != null && o.books.length > 1) {
+        box.insertAdjacentHTML('beforeend', `<div class="stc-odds-mixed">Each leg at its best book: <strong>${fmtAmerican(o.mixed)}</strong> <span>(reference only: an SGP has to be placed at one book)</span></div>`);
+    }
+    box.insertAdjacentHTML('beforeend', `<div class="stc-odds-disclaimer">${escHtml(MULTIPLIED_NOTE)}.</div>`);
+    return box;
+}
+
+function renderBookTable(books, pricedCount) {
+    const t = document.createElement('div'); t.className = 'stc-book-table';
+    t.innerHTML = `<div class="stc-book-row stc-book-head"><div>Book</div><div>Legs</div><div>Legs multiplied</div><div></div></div>`;
+    const best = books.find(b => b.full);
+    books.forEach(b => {
+        const r = document.createElement('div'); r.className = `stc-book-row${b === best ? ' best' : ''}${b.full ? '' : ' short'}`;
+        const link = b.full && b.link ? `<a class="stc-book-go" href="${escHtml(b.link)}" target="_blank" rel="noopener">Open →</a>` : '';
+        r.innerHTML = `<div>${escHtml(b.book)}${b === best ? ' <span class="stc-book-badge">Best</span>' : ''}</div><div>${b.covered}/${pricedCount}</div><div>${b.full ? fmtAmerican(b.price) : '—'}</div><div>${link}</div>`;
+        t.appendChild(r);
+    });
+    if (!best) t.insertAdjacentHTML('beforeend', '<div class="stc-odds-empty">No single book posts every priced leg.</div>');
+    return t;
+}
+
+// ============================================================
+// [MULTI-TEAM SLIP] GROUP BLOCKS
+// ============================================================
+// The active group renders exactly like the single-team tool (conditions panel + results).
+// Every other group collapses to a one-line summary with Edit / Remove, and can expand to
+// show its last results read-only.
+function groupLabel(g) {
+    const adapter = getAdapter();
+    if (!g.selectedTeam) return 'No team yet';
+    return adapter.displayLabel ? adapter.displayLabel(g.selectedTeam) : (adapter.teamNames[g.selectedTeam] || g.selectedTeam);
+}
+function liveTeamKeys() {
+    const adapter = getAdapter();
+    return new Set(adapter.usesGameEntries ? adapter.gameEntries(state.games).map(e => e.key) : adapter.extractTeamsPlaying(state.games));
+}
+function groupStarted(g, live) { return !!g.selectedTeam && !(live || liveTeamKeys()).has(g.selectedTeam); }
+
+function renderGroups() {
+    const sec = document.getElementById('stc-groups-section'); if (!sec) return;
+    sec.innerHTML = '';
+    const multi = state.groups.length > 1;
+    const live = liveTeamKeys();
+    state.groups.forEach((g, i) => {
+        if (i === state.activeGroup) {
+            const block = document.createElement('div'); block.className = multi ? 'stc-group stc-group-active' : '';
+            const cs = document.createElement('div'); cs.id = 'stc-conditions-section';
+            const rs = document.createElement('div'); rs.id = 'stc-results-section';
+            block.appendChild(cs); block.appendChild(rs); sec.appendChild(block);
+            if (!g.selectedTeam) {
+                if (multi) {
+                    cs.innerHTML = `<div class="stc-group-pick">Pick a team above for Team ${i + 1} of the slip.</div>`;
+                    const cancel = document.createElement('button'); cancel.className = 'stc-btn stc-btn-secondary'; cancel.textContent = 'Cancel';
+                    cancel.addEventListener('click', () => removeGroup(i));
+                    cs.firstChild.appendChild(cancel);
+                }
+            } else if (g.roster.length) {
+                renderConditionsPanel(cs);
+                if (g.results && !g.results.error) renderResults(rs, g.results, g, true);
+            }
+            return;
+        }
+        sec.appendChild(renderCollapsedGroup(g, i, groupStarted(g, live)));
+    });
+}
+
+function renderCollapsedGroup(g, i, started) {
+    const block = document.createElement('div'); block.className = `stc-group stc-group-collapsed${started ? ' started' : ''}`;
+    const r = g.results && !g.results.error ? g.results : null;
+    const price = g.odds?.bestBook ? `${fmtAmerican(g.odds.bestBook.price)} ${g.odds.bestBook.book}` : '';
+    const head = document.createElement('div'); head.className = 'stc-group-head';
+    head.innerHTML = `<span class="stc-chevron">&#9654;</span><div class="stc-group-name">Team ${i + 1}: ${escHtml(groupLabel(g))}${started ? ' <span class="stc-group-tag">Started</span>' : ''}</div>
+        <div class="stc-group-meta">${g.conditions.length} leg${g.conditions.length !== 1 ? 's' : ''}${r ? ` · ${r.combined.rate}% hit` : ' · not checked'}${price ? ` · ${escHtml(price)}` : ''}</div>`;
+    const btns = document.createElement('div'); btns.className = 'stc-group-btns';
+    const edit = document.createElement('button'); edit.className = 'stc-btn stc-btn-secondary stc-btn-sm'; edit.textContent = 'Edit';
+    edit.addEventListener('click', e => { e.stopPropagation(); activateGroup(i); });
+    const rm = document.createElement('button'); rm.className = 'stc-btn stc-btn-secondary stc-btn-sm'; rm.textContent = 'Remove';
+    rm.addEventListener('click', e => { e.stopPropagation(); removeGroup(i); });
+    btns.appendChild(edit); btns.appendChild(rm); head.appendChild(btns);
+    block.appendChild(head);
+    const body = document.createElement('div'); body.className = 'stc-group-body';
+    if (r) renderResults(body, r, g, false); else body.innerHTML = '<div class="stc-odds-empty">Not checked yet. Edit this team and press Check.</div>';
+    head.addEventListener('click', () => { const o = body.classList.toggle('open'); head.querySelector('.stc-chevron').classList.toggle('open', o); });
+    block.appendChild(body);
+    return block;
+}
+
+function onAddTeamClicked() {
+    if (state.groups.length >= MAX_GROUPS || slipLegCount() >= MAX_SLIP_LEGS) return;
+    state.groups.push(newGroup());
+    state.activeGroup = state.groups.length - 1;
+    const ts = document.getElementById('stc-team-section');
+    renderTeamSelector(ts);
+    renderGroups(); renderSlipSummary();
+    if (ts.scrollIntoView) ts.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function activateGroup(i) {
+    // Leaving an empty, team-less group drops it.
+    const cur = state.groups[state.activeGroup];
+    if (cur && !cur.selectedTeam && state.groups.length > 1 && i !== state.activeGroup) {
+        state.groups.splice(state.activeGroup, 1);
+        if (i > state.activeGroup) i--;
+    }
+    state.activeGroup = Math.max(0, Math.min(i, state.groups.length - 1));
+    renderTeamSelector(document.getElementById('stc-team-section'));
+    renderGroups(); renderSlipSummary();
+}
+
+function removeGroup(i) {
+    state.groups.splice(i, 1);
+    if (!state.groups.length) state.groups.push(newGroup());
+    if (i < state.activeGroup) state.activeGroup--;
+    state.activeGroup = Math.max(0, Math.min(state.activeGroup, state.groups.length - 1));
+    renderTeamSelector(document.getElementById('stc-team-section'));
+    renderGroups(); renderSlipSummary();
+}
+
+// ============================================================
+// [MULTI-TEAM SLIP] SLIP SUMMARY
+// ============================================================
+// Per group: its own SGP hit rate (season + recent), best book and multiplied price.
+// Slip, one book: multiplied price at the best book covering every live group's priced legs.
+// Slip, historical estimate: product of the groups' hit rates — an estimate, never a measured rate
+// (different teams play on different dates, so there is no shared pool of games to intersect).
+// A group whose game has started is greyed out and left out of both slip numbers.
+function renderSlipSummary() {
+    const sec = document.getElementById('stc-slip-section'); if (!sec) return;
+    sec.innerHTML = '';
+    const groups = state.groups.filter(g => g.selectedTeam);
+    if (groups.length < 2) return;
+    const adapter = getAdapter();
+    const recentLabel = adapter.recentLabel || 'Last 30 Days';
+    const live = liveTeamKeys();
+
+    const box = document.createElement('div'); box.className = 'stc-slip';
+    box.innerHTML = `<div class="stc-slip-title">Slip &mdash; ${groups.length} Teams</div>`;
+    const tbl = document.createElement('div'); tbl.className = 'stc-slip-table';
+    tbl.innerHTML = `<div class="stc-slip-row stc-slip-head"><div>Team</div><div>Season</div><div>${escHtml(recentLabel)}</div><div>Best book</div></div>`;
+    const included = [];
+    groups.forEach(g => {
+        const i = state.groups.indexOf(g);
+        const started = groupStarted(g, live);
+        const r = g.results && !g.results.error ? g.results : null;
+        const bb = g.odds?.bestBook;
+        if (!started && r) included.push(g);
+        const row = document.createElement('div'); row.className = `stc-slip-row${started ? ' started' : ''}`;
+        row.innerHTML = `<div>Team ${i + 1}: ${escHtml(groupLabel(g))}${started ? ' <span class="stc-group-tag">Started</span>' : ''}</div>
+            <div>${r ? `${r.combined.rate}%<span>${r.combined.hits}/${r.combined.eligible}</span>` : '—'}</div>
+            <div>${r ? `${r.combined.last30Rate}%<span>${r.combined.last30Hits}/${r.combined.last30Eligible}</span>` : '—'}</div>
+            <div>${bb ? `${fmtAmerican(bb.price)}<span>${escHtml(bb.book)}</span>` : (r ? '—' : 'Not checked')}</div>`;
+        tbl.appendChild(row);
+    });
+    box.appendChild(tbl);
+
+    const unchecked = groups.filter(g => !(g.results && !g.results.error) && !groupStarted(g, live)).length;
+    if (unchecked) box.insertAdjacentHTML('beforeend', `<div class="stc-odds-partial">${unchecked} team${unchecked > 1 ? 's are' : ' is'} not checked yet and ${unchecked > 1 ? 'are' : 'is'} left out of the slip numbers.</div>`);
+
+    if (included.length >= 1) {
+        // Historical estimate (product of rates), never shown as a measured hit rate.
+        const prod = key => included.reduce((p, g) => p * (Number(g.results.combined[key]) || 0) / 100, 1) * 100;
+        const fmtPct = v => v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toFixed(3);
+        const est = document.createElement('div'); est.className = 'stc-result-stats stc-slip-stats';
+        est.innerHTML = `
+            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}%</div><div class="stc-result-stat-detail">Product of ${included.length} team hit rates</div></div>
+            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · ${escHtml(recentLabel.toLowerCase())}</div><div class="stc-result-stat-value">${fmtPct(prod('last30Rate'))}%</div><div class="stc-result-stat-detail">An estimate, not a measured rate</div></div>`;
+        // Slip at one book: every included group's legs pooled, ranked like a single group.
+        const legs = included.flatMap(g => (g.odds ? g.odds.legs : []));
+        const slip = legs.length ? summarizeLegs(legs) : null;
+        const bb = slip?.bestBook;
+        est.insertAdjacentHTML('beforeend', `<div class="stc-result-stat"><div class="stc-result-stat-label">Slip at one book</div><div class="stc-result-stat-value">${bb ? fmtAmerican(bb.price) : '—'}</div><div class="stc-result-stat-detail">${bb ? escHtml(bb.book) + (slip.pricedCount < slip.legCount ? ` · ${slip.pricedCount} of ${slip.legCount} legs priced` : '') : 'No single book posts every priced leg'}</div></div>`);
+        box.appendChild(est);
+        if (slip && slip.books.length) {
+            const det = document.createElement('div'); det.className = 'stc-dates-toggle';
+            det.innerHTML = '<span class="stc-chevron">&#9654;</span> Every book for the whole slip';
+            const tb = renderBookTable(slip.books, slip.pricedCount); tb.style.display = 'none';
+            det.addEventListener('click', () => { const o = tb.style.display === 'none'; tb.style.display = o ? '' : 'none'; det.querySelector('.stc-chevron').classList.toggle('open', o); });
+            box.appendChild(det); box.appendChild(tb);
+        }
+        // Two groups from the same game: books price those legs as one SGP.
+        const seen = new Map(); let sameGame = false;
+        included.forEach(g => (g.odds?.matchups || []).forEach(m => { if (seen.has(m) && seen.get(m) !== g) sameGame = true; seen.set(m, g); }));
+        if (sameGame) box.insertAdjacentHTML('beforeend', '<div class="stc-odds-partial">Two teams in this slip play each other. Books will price their legs together as one same-game parlay, and their hit rates were measured separately.</div>');
+    }
+    box.insertAdjacentHTML('beforeend', `<div class="stc-odds-disclaimer">${escHtml(MULTIPLIED_NOTE)}. Hit rates are never merged across teams.</div>`);
+    sec.appendChild(box);
 }
 
 // ============================================================
