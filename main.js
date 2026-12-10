@@ -49,9 +49,9 @@ const state = {
     openGroups: null,    // [COLLAPSIBLE DATES] Set of expanded date-section labels (null = default: first open)
 };
 
-// [MULTI-TEAM SLIP] limits (plan decision, Dec 6): 4 team groups and 15 legs per slip; 10 per group as before.
-const MAX_GROUPS = 4;
-const MAX_SLIP_LEGS = 15;
+// [MULTI-TEAM SLIP] limits: 10 team groups and 20 legs per slip (raised from 4 / 15 for cross-sport slips, Dec 10); 10 per group as before.
+const MAX_GROUPS = 10;
+const MAX_SLIP_LEGS = 20;
 function newGroup(sport) { return { id: Date.now() + Math.random(), sport: sport || state.activeSport, label: '', selectedTeam: null, roster: [], conditions: [], results: null, odds: null, oddsError: false }; }
 ['selectedTeam', 'roster', 'conditions', 'results', 'odds'].forEach(k => Object.defineProperty(state, k, {
     get() { const g = state.groups[state.activeGroup]; return g ? g[k] : (k === 'roster' || k === 'conditions' ? [] : null); },
@@ -1484,11 +1484,11 @@ function renderSlipSummary() {
     if (included.length >= 1) {
         // Historical estimate (product of rates), never shown as a measured hit rate.
         const prod = key => included.reduce((p, g) => p * (Number(g.results.combined[key]) || 0) / 100, 1) * 100;
-        const fmtPct = v => v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toFixed(3);
+        const fmtPct = v => v >= 10 ? v.toFixed(1) + '%' : v >= 1 ? v.toFixed(2) + '%' : v >= 0.01 ? v.toFixed(3) + '%' : v > 0 ? `1 in ${Math.round(100 / v).toLocaleString()}` : '0%';
         const est = document.createElement('div'); est.className = 'stc-result-stats stc-slip-stats';
         est.innerHTML = `
-            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}%</div><div class="stc-result-stat-detail">Product of ${included.length} team hit rates</div></div>
-            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · ${escHtml(recentLabel.toLowerCase())}</div><div class="stc-result-stat-value">${fmtPct(prod('last30Rate'))}%</div><div class="stc-result-stat-detail">An estimate, not a measured rate</div></div>`;
+            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Product of ${included.length} team hit rates</div></div>
+            <div class="stc-result-stat"><div class="stc-result-stat-label">Historical estimate · ${escHtml(recentLabel.toLowerCase())}</div><div class="stc-result-stat-value">${fmtPct(prod('last30Rate'))}</div><div class="stc-result-stat-detail">An estimate, not a measured rate</div></div>`;
         // Slip at one book: every included group's legs pooled, ranked like a single group.
         const legs = included.flatMap(g => (g.odds ? g.odds.legs : []));
         const slip = legs.length ? summarizeLegs(legs) : null;
