@@ -31,7 +31,7 @@ price: books reprice same-game parlays for correlation, so it is always labelled
 - Props with no market have `oddsProp: null` in their sport's `config.js` (NHL PP Goals and Hits, NFL Targets).
 - A line that isn't posted offers the nearest posted half-point lines as one-click swaps.
 
-**+ Add Another Team** builds a slip of up to 4 teams and 15 legs in one sport. Each team is checked as its
+**+ Add Another Team** builds a slip of up to 4 teams and 15 legs. Switching the sport tab keeps the slip and opens a new team for that sport, so a slip can mix sports; **Edit** on another sport's team loads that sport's board. Each team is checked as its
 own SGP; the slip summary shows each team's hit rate and best book, the slip's multiplied price at the best
 book covering every leg, and a "historical estimate" that is the product of the teams' hit rates (never a
 measured rate). Teams whose game has started are greyed out and left out of the slip numbers.

@@ -222,6 +222,7 @@ export async function priceGroup(sport, conditions, isBinary, teamHints) {
     };
 
     const matchups = new Set();
+    let gameMs = null;   // kickoff/puck drop of the group's game, so a slip can grey it out once started
     const legs = targets.map(({ cond, target }) => {
         const leg = { cond, target, status: target.kind, note: target.note, books: {}, best: null, nearest: [] };
         if (target.kind !== 'priced') return leg;
@@ -251,6 +252,7 @@ export async function priceGroup(sport, conditions, isBinary, teamHints) {
                 leg.books[book] = { odds, link };
             }
             if (r[C.matchup]) matchups.add(String(r[C.matchup]));
+            const t = stampMs(r[C.gameTime]); if (t != null && (gameMs == null || t < gameMs)) gameMs = t;
         });
         const entries = Object.entries(leg.books);
         if (!entries.length) { leg.status = 'nomarket'; leg.note = 'No odds posted'; return leg; }
@@ -260,7 +262,7 @@ export async function priceGroup(sport, conditions, isBinary, teamHints) {
         return leg;
     });
 
-    return { ...summarizeLegs(legs), matchups: [...matchups] };
+    return { ...summarizeLegs(legs), matchups: [...matchups], gameMs };
 }
 
 function playerNameOf(p) { return stripTag(p?.cleanName || p?.displayName || ''); }
