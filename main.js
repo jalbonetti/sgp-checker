@@ -25,23 +25,28 @@ import { runMLBParlayCheck } from './mlb/parlayEngine.js';
 // [FOOTBALL EDIT 1/6] one factory serves NFL + NCAAF
 import { makeFootballAdapter } from './football/adapter.js';
 
+// [PARLAY BUILDER] prices from the live <Sport>PlayerPropOdds / <Sport>GameOdds tables
+import { BOOK_ORDER, NO_LINK_BOOKS, fetchPropOdds, fetchGameOdds, pricePropLeg, priceLineLeg, gameLineOptions,
+    summarizePricings, targetLabel, lineLabel, fmtAmerican } from './services/oddsService.js';
+
 // ============================================================
 // STATE
 // ============================================================
+// Sport-specific working state. The builder keeps several sports loaded at once: each sport's
+// fields are snapshotted into sportCtx after loading, and swapped back in (useSport) before any
+// adapter call. Adapter calls run one at a time through a queue (inSport), so an adapter that
+// awaits mid-call never reads another sport's fields.
 const state = {
-    activeSport: null, // 'nba' | 'wnba' | 'nhl' | 'mlb' | 'nfl' | 'ncaaf'
+    activeSport: null,   // the sport whose fields are currently swapped in
     games: [],
-    selectedTeam: null,
-    roster: [],
-    conditions: [],
     nameMap: null,       // alias/name map (sport-specific)
     reverseNameMap: null, // reverse lookup
-    results: null,
     mlbLineups: [],      // MLB: cached lineups (sliced per team + game leg in fetchRoster)
     wnbaMatchupPlayers: [], // WNBA: slate + rosters in one table, cached once per load
     nbaMatchupPlayers: [],  // NBA: same pattern (BasketMatchupsPlayers)
     footballPlayers: [], // NFL/NCAAF: matchups-player rows, cached once per load  [FOOTBALL EDIT 2/6]
-    openGroups: null,    // [COLLAPSIBLE DATES] Set of expanded date-section labels (null = default: first open)
+    roster: [],          // football runCheck reads the team's roster names from here
+    openGroups: null,
 };
 
 const HOCKEY_INJURY_REGEX = /\s*\((DTD|Out|IR|LTIR)\)\s*$/;
@@ -108,12 +113,13 @@ function stampToMs(stamp) {
 const NFL_ADAPTER = makeFootballAdapter('nfl', state);
 const NCAAF_ADAPTER = makeFootballAdapter('ncaaf', state);
 
-function getAdapter() {
-    return state.activeSport === 'nhl' ? NHL_ADAPTER
-         : state.activeSport === 'mlb' ? MLB_ADAPTER
-         : state.activeSport === 'wnba' ? WNBA_ADAPTER
-         : state.activeSport === 'nfl' ? NFL_ADAPTER
-         : state.activeSport === 'ncaaf' ? NCAAF_ADAPTER
+function getAdapter() { return adapterFor(state.activeSport); }
+function adapterFor(sport) {
+    return sport === 'nhl' ? NHL_ADAPTER
+         : sport === 'mlb' ? MLB_ADAPTER
+         : sport === 'wnba' ? WNBA_ADAPTER
+         : sport === 'nfl' ? NFL_ADAPTER
+         : sport === 'ncaaf' ? NCAAF_ADAPTER
          : NBA_ADAPTER;
 }
 
@@ -689,479 +695,811 @@ function processHockeyRoster(data, team) {
 }
 
 // ============================================================
+// PARLAY BUILDER (2026-12-11 rebuild)
+// ============================================================
+// A slip holds up to 20 legs from any games in any visible sport. "Add Leg" walks
+// sport -> game -> bet (a player prop with the checker's conditions, or a posted game line).
+// Legs from the same game are grouped into an SGP automatically. "Build" then:
+//   - backtests every SGP against the game logs, one hit rate per team (a game's two teams
+//     are never merged: their logs only overlap on head-to-head dates);
+//   - prices every leg at the ticked books (one filtered read per sport per table);
+//   - shows each SGP's and the whole slip's legs-multiplied price per book, plus EV % per leg.
+// Game lines get prices and EV but no hit rate. A sport with no games left is blanked out, and
+// started games drop out of the picker and out of a Build.
+
+const MAX_LEGS = 20;
+const MAX_GAMES = 20;
+const MAX_LEGS_PER_TEAM = CONFIG.MAX_CONDITIONS;   // the engines' per-team condition limit (10)
+const BOOKS_KEY = 'sgpBuilder.books.v1';
+const MULTIPLIED_NOTE = "Legs multiplied: the book's parlay and SGP prices will differ";
+
+const slip = {
+    legs: [],          // see makePropLeg / makeLineLeg
+    books: loadBooks(),
+    build: null,       // last Build: { stale, games: [...], summary, errors }
+    picker: null,      // open Add Leg panel: { step, sport, game, tab, teamSide, draft, editId, lineRows, lineState }
+    building: false,
+};
+
+const sportCtx = {};            // sport -> { status: 'loading'|'ready'|'error', data, promise }
+const rosterCache = new Map();  // sport|teamKey -> Promise<roster>
+const SPORT_FIELDS = ['games', 'nameMap', 'reverseNameMap', 'mlbLineups', 'wnbaMatchupPlayers', 'nbaMatchupPlayers', 'footballPlayers'];
+const FIELD_DEFAULTS = { games: [], nameMap: null, reverseNameMap: null, mlbLineups: [], wnbaMatchupPlayers: [], nbaMatchupPlayers: [], footballPlayers: [] };
+
+function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])); }
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+function fmtEv(v) { return v == null ? '' : `${v > 0 ? '+' : ''}${(+v).toFixed(1)}%`; }
+
+function loadBooks() {
+    try { const v = JSON.parse(localStorage.getItem(BOOKS_KEY) || 'null'); if (Array.isArray(v)) { const b = v.filter(x => BOOK_ORDER.includes(x)); if (b.length) return b; } } catch (e) { /* private mode */ }
+    return BOOK_ORDER.slice();
+}
+function saveBooks() { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(slip.books)); } catch (e) { /* ignore */ } }
+
+// ------------------------------------------------------------
+// Sport contexts + the adapter queue
+// ------------------------------------------------------------
+let adapterChain = Promise.resolve();
+function useSport(sport) {
+    state.activeSport = sport;
+    const d = sportCtx[sport]?.data;
+    SPORT_FIELDS.forEach(f => { state[f] = d ? d[f] : (Array.isArray(FIELD_DEFAULTS[f]) ? [] : FIELD_DEFAULTS[f]); });
+}
+/** Run fn(adapter) with this sport's fields swapped in, after every earlier adapter call finished. */
+function inSport(sport, fn) {
+    const p = adapterChain.then(() => { useSport(sport); return fn(adapterFor(sport)); });
+    adapterChain = p.catch(() => {});
+    return p;
+}
+function loadSport(sport) {
+    if (sportCtx[sport]?.promise) return sportCtx[sport].promise;
+    const ctx = sportCtx[sport] = { status: 'loading', data: null };
+    ctx.promise = inSport(sport, async a => {
+        await a.loadInitialData();
+        const data = {}; SPORT_FIELDS.forEach(f => { data[f] = state[f]; });
+        ctx.data = data; ctx.status = 'ready';
+    }).catch(e => { console.error(`Load ${sport} failed:`, e); ctx.status = 'error'; });
+    return ctx.promise;
+}
+function rosterFor(sport, teamKey) {
+    const k = `${sport}|${teamKey}`;
+    if (!rosterCache.has(k)) {
+        const p = inSport(sport, a => a.fetchRoster(teamKey));
+        p.catch(() => rosterCache.delete(k));
+        rosterCache.set(k, p);
+    }
+    return rosterCache.get(k);
+}
+
+// ------------------------------------------------------------
+// Games per sport (pure: reads the sport's snapshot, never the swapped-in state)
+// ------------------------------------------------------------
+function startedOf(stamp, ms) { return ms != null ? ms <= Date.now() : hasStarted(stamp); }
+function dayOf(stamp) {
+    const m = String(stamp || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    if (!m) return '';
+    const d = new Date(+m[3], +m[1] - 1, +m[2]);
+    return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]} ${+m[1]}/${+m[2]}`;
+}
+function clockOf(stamp) { const m = String(stamp || '').match(/(\d{1,2}:\d{2}\s*[AP]M)/i); return m ? `${m[1]} ET` : ''; }
+
+function gamesFor(sport) {
+    const d = sportCtx[sport]?.data; if (!d) return [];
+    const a = adapterFor(sport);
+    const out = new Map();
+    const add = (awayKey, awayCode, awayName, homeKey, homeCode, homeName, stamp, extra) => {
+        const ms = stampToMs(stamp);
+        if (startedOf(stamp, ms)) return;
+        const id = `${sport}|${awayKey}@${homeKey}|${String(stamp || '').trim()}`;
+        if (out.has(id)) return;
+        out.set(id, {
+            id, sport, startMs: ms, stamp: String(stamp || '').trim(), time: clockOf(stamp), day: dayOf(stamp),
+            away: { key: awayKey, code: awayCode, name: awayName || awayCode },
+            home: { key: homeKey, code: homeCode, name: homeName || homeCode },
+            ...(extra || {}),
+        });
+    };
+    if (sport === 'nba' || sport === 'wnba') {
+        const rows = sport === 'nba' ? d.nbaMatchupPlayers : d.wnbaMatchupPlayers;
+        const code = sport === 'nba' ? nbaCode : (x => String(x || '').trim());
+        (rows || []).forEach(r => {
+            const [pair, stamp = ''] = String(r['Matchup ID'] || '').split('|');
+            const [aw, hm] = String(pair || '').split('@').map(code);
+            if (!a.teamNames[aw] || !a.teamNames[hm]) return;
+            add(aw, aw, a.teamNames[aw], hm, hm, a.teamNames[hm], stamp);
+        });
+    } else if (sport === 'nhl') {
+        (d.games || []).forEach(g => {
+            const team = String(g['Team'] || '').trim(), opp = String(g['Opponent'] || '').trim();
+            if (!a.teamNames[team] || !a.teamNames[opp]) return;
+            const home = String(g['Home/Away'] || '') === 'Home';
+            const [aw, hm] = home ? [opp, team] : [team, opp];
+            add(aw, aw, a.teamNames[aw], hm, hm, a.teamNames[hm], g['Game Time']);
+        });
+    } else if (sport === 'mlb') {
+        const entries = a.gameEntries(d.games || []);
+        (d.games || []).forEach(g => {
+            const matchup = String(g['Matchup'] || '');
+            if (hasStarted(g['Gametime'])) return;
+            const found = Object.entries(MLB_TEAM_FULL_NAMES).map(([c, full]) => ({ c, full, i: matchup.indexOf(full) }))
+                .filter(x => x.i >= 0).sort((x, y) => x.i - y.i);
+            if (found.length !== 2) return;
+            const gn = mlbGameNumOf(matchup);
+            const keyOf = c => (entries.find(e => e.code === c && e.gameNum === gn) || entries.find(e => e.code === c && e.gameNum == null) || entries.find(e => e.code === c) || {}).key || c;
+            add(keyOf(found[0].c), found[0].c, found[0].full, keyOf(found[1].c), found[1].c, found[1].full, g['Gametime'], gn ? { tag: `Game ${gn}` } : null);
+        });
+    } else {   // nfl / ncaaf
+        (d.games || []).forEach(g => {
+            const codes = String(g['Matchup ID'] || '').split('|')[0].split('@').map(x => x.trim());
+            if (codes.length !== 2 || !codes[0] || !codes[1]) return;
+            add(codes[0], codes[0], a.teamNames[codes[0]], codes[1], codes[1], a.teamNames[codes[1]], g['Gametime']);
+        });
+    }
+    return [...out.values()].sort((x, y) => (x.startMs ?? Infinity) - (y.startMs ?? Infinity) || (clockToMinutes(x.stamp) ?? 0) - (clockToMinutes(y.stamp) ?? 0) || x.home.name.localeCompare(y.home.name));
+}
+function gameStarted(g) { return startedOf(g.stamp, g.startMs); }
+function gameTitle(g, withSport) {
+    return `${withSport ? adapterFor(g.sport).label + ' · ' : ''}${g.away.name} @ ${g.home.name}${g.tag ? ` (${g.tag})` : ''}`;
+}
+function gameWhen(g) { return [g.day, g.time].filter(Boolean).join(' · '); }
+
+// ------------------------------------------------------------
+// Legs
+// ------------------------------------------------------------
+function newId() { return Date.now() + Math.random(); }
+function makePropLeg(game, teamSide, d) {
+    return { id: newId(), kind: 'prop', sport: game.sport, game, teamSide, teamKey: game[teamSide].key,
+        player: d.player, scope: d.scope, propId: d.propId, propDef: d.propDef, direction: d.direction, value: d.value };
+}
+function makeLineLeg(game, o) {
+    return { id: newId(), kind: 'line', sport: game.sport, game, market: o.market, side: o.side, line: o.line };
+}
+function slipGames() {
+    const map = new Map();
+    slip.legs.forEach(l => { if (!map.has(l.game.id)) map.set(l.game.id, { game: l.game, legs: [] }); map.get(l.game.id).legs.push(l); });
+    return [...map.values()];
+}
+function teamLegs(game, teamSide, excludeId) { return slip.legs.filter(l => l.kind === 'prop' && l.game.id === game.id && l.teamSide === teamSide && l.id !== excludeId); }
+function canAddLeg() { return slip.legs.length < MAX_LEGS; }
+function canAddGame(game) { return slipGames().some(g => g.game.id === game.id) || slipGames().length < MAX_GAMES; }
+
+function legText(l) {
+    if (l.kind === 'line') return `<strong>${escHtml(lineLabel(l))}</strong> <span class="stc-leg-market">${escHtml(l.market)}</span>`;
+    const a = adapterFor(l.sport);
+    const name = escHtml(l.player?.cleanName || l.player?.displayName || '');
+    if (l.scope === 'dnp') return `<strong>${name}</strong> &mdash; Does Not Play`;
+    if (l.propId === 'none' || !l.propDef) return `<strong>${name}</strong> &mdash; plays`;
+    const scope = l.scope === 'starts' ? 'Starts · ' : l.scope === 'off_bench' ? 'Off Bench · ' : '';
+    const val = a.isBinaryProp(l.propDef) ? (l.direction === 'no' ? 'No' : 'Yes') : `${l.direction === 'lt' ? '&lt;' : '≥'} ${escHtml(l.value)}`;
+    return `<strong>${name}</strong> &mdash; ${scope}${escHtml(l.propDef.label)} ${val}`;
+}
+function markStale() { if (slip.build) slip.build.stale = true; }
+
+// ============================================================
 // INIT
 // ============================================================
-// Boot once the DOM is ready — or right away if the script lands after DOMContentLoaded
-// (the bundled build is a classic deferred script, and Webflow injects custom code late).
 async function bootSGP() {
     injectStyles();
     const root = document.getElementById('stc-root'); if (!root) return;
-
-    const visibleSports = getVisibleSports();
-
-    if (visibleSports.length === 0) {
-        root.innerHTML = '<div class="stc-error">No sports are currently enabled.</div>';
-        return;
-    }
-
-    // Default to first visible sport
-    state.activeSport = visibleSports[0];
-
-    root.innerHTML = `<div class="stc-header"><h1 class="stc-title">Same Game Parlay <span class="stc-title-accent">Builder</span></h1>
-        <p class="stc-subtitle">Backtest your SGP legs against real game logs and see how often they actually hit together</p></div>
-        <div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Loading...</div></div>`;
-
-    try {
-        await getAdapter().loadInitialData();
-        renderApp(root);
-    } catch (e) {
-        console.error('Init error:', e);
-        root.innerHTML = `<div class="stc-header"><h1 class="stc-title">Same Game Parlay <span class="stc-title-accent">Builder</span></h1></div><div class="stc-error">Failed to load. Please refresh.</div>`;
-    }
+    const visible = getVisibleSports();
+    if (!visible.length) { root.innerHTML = '<div class="stc-error">No sports are currently enabled.</div>'; return; }
+    renderApp(root);
+    // Load every visible sport's slate in the background (one at a time), so the picker can
+    // blank out sports whose games have all started.
+    visible.forEach(s => loadSport(s).then(() => { if (slip.picker && slip.picker.step === 'sport') renderPicker(); renderSlip(); }));
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootSGP);
 else bootSGP();
 
 function renderApp(root) {
     root.innerHTML = '';
+    root.appendChild(el('div', 'stc-header', `<h1 class="stc-title">Parlay <span class="stc-title-accent">Builder</span></h1>
+        <p class="stc-subtitle">Build a parlay from any games, backtest every same-game group against real game logs, and compare the price at every book</p>`));
+    root.appendChild(Object.assign(el('div', 'stc-toolbar'), { id: 'stc-toolbar' }));
+    root.appendChild(Object.assign(el('div'), { id: 'stc-slip' }));
+    root.appendChild(Object.assign(el('div'), { id: 'stc-picker' }));
+    root.appendChild(Object.assign(el('div'), { id: 'stc-build' }));
+    renderToolbar(); renderSlip(); renderPicker(); renderBuild();
+}
 
-    // Header
-    const h = document.createElement('div'); h.className = 'stc-header';
-    h.innerHTML = `<h1 class="stc-title">Same Game Parlay <span class="stc-title-accent">Builder</span></h1><p class="stc-subtitle">Backtest your SGP legs against real game logs and see how often they actually hit together</p>`;
-    root.appendChild(h);
-
-    // Sport tabs (only if multiple sports visible)
-    const visibleSports = getVisibleSports().map(id => ({ id, label: SPORT_LABELS[id] || id.toUpperCase() }));
-
-    if (visibleSports.length > 1) {
-        const tabContainer = document.createElement('div'); tabContainer.className = 'stc-sport-tabs'; tabContainer.id = 'stc-sport-tabs';
-        visibleSports.forEach(sport => {
-            const tab = document.createElement('button');
-            tab.className = `stc-sport-tab${state.activeSport === sport.id ? ' active' : ''}`;
-            tab.textContent = sport.label;
-            tab.dataset.sport = sport.id;
-            tab.addEventListener('click', () => onSportTabClicked(sport.id));
-            tabContainer.appendChild(tab);
+// ============================================================
+// TOOLBAR — book filter
+// ============================================================
+function renderToolbar() {
+    const t = document.getElementById('stc-toolbar'); if (!t) return;
+    const open = t.dataset.open === '1';
+    t.innerHTML = '';
+    const n = slip.books.length;
+    const btn = el('button', 'stc-books-btn', `Books: <strong>${n === BOOK_ORDER.length ? 'All' : n}</strong> <span class="stc-chevron${open ? ' open' : ''}">&#9654;</span>`);
+    btn.title = 'Only these books are searched for prices';
+    btn.addEventListener('click', () => { t.dataset.open = open ? '0' : '1'; renderToolbar(); });
+    t.appendChild(btn);
+    if (n < BOOK_ORDER.length) t.appendChild(el('span', 'stc-books-summary', escHtml(slip.books.join(', '))));
+    if (!open) return;
+    const panel = el('div', 'stc-books-panel');
+    BOOK_ORDER.forEach(b => {
+        const on = slip.books.includes(b);
+        const chip = el('button', `stc-chip${on ? ' on' : ''}`, `${escHtml(b)}${NO_LINK_BOOKS.includes(b) ? '<span class="stc-chip-s">no links</span>' : ''}`);
+        chip.addEventListener('click', () => {
+            if (on && slip.books.length === 1) return;   // keep at least one
+            slip.books = on ? slip.books.filter(x => x !== b) : BOOK_ORDER.filter(x => x === b || slip.books.includes(x));
+            saveBooks(); markStale(); renderToolbar(); renderBuild();
         });
-        root.appendChild(tabContainer);
-    }
-
-    // Content sections
-    const ts = document.createElement('div'); ts.id = 'stc-team-section'; root.appendChild(ts); renderTeamSelector(ts);
-    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-conditions-section' }));
-    root.appendChild(Object.assign(document.createElement('div'), { id: 'stc-results-section' }));
+        panel.appendChild(chip);
+    });
+    const all = el('button', 'stc-chip stc-chip-all', 'All');
+    all.addEventListener('click', () => { slip.books = BOOK_ORDER.slice(); saveBooks(); markStale(); renderToolbar(); renderBuild(); });
+    panel.appendChild(all);
+    t.appendChild(panel);
 }
 
 // ============================================================
-// SPORT TAB SWITCHING
+// SLIP
 // ============================================================
-async function onSportTabClicked(sportId) {
-    if (state.activeSport === sportId) return;
-
-    state.activeSport = sportId;
-    state.selectedTeam = null;
-    state.conditions = [];
-    state.results = null;
-    state.roster = [];
-    state.games = [];
-    state.nameMap = null;
-    state.reverseNameMap = null;
-    state.mlbLineups = [];
-    state.wnbaMatchupPlayers = [];
-    state.nbaMatchupPlayers = [];
-    state.footballPlayers = [];   // [FOOTBALL EDIT 4/6]
-    state.openGroups = null;      // [COLLAPSIBLE DATES]
-
-    const root = document.getElementById('stc-root');
-
-    // Update tab active states
-    const tabs = root.querySelectorAll('.stc-sport-tab');
-    tabs.forEach(t => t.classList.toggle('active', t.dataset.sport === sportId));
-
-    // Show loading in content area
-    const ts = document.getElementById('stc-team-section');
-    const cs = document.getElementById('stc-conditions-section');
-    const rs = document.getElementById('stc-results-section');
-    cs.innerHTML = ''; rs.innerHTML = '';
-    ts.innerHTML = `<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Loading ${getAdapter().label}...</div></div>`;
-
-    try {
-        await getAdapter().loadInitialData();
-        renderTeamSelector(ts);
-    } catch (e) {
-        console.error('Sport switch error:', e);
-        ts.innerHTML = '<div class="stc-error">Failed to load. Please try again.</div>';
-    }
-}
-
-// ============================================================
-// TEAM SELECTOR
-// ============================================================
-function renderTeamSelector(c) {
+function renderSlip() {
+    const c = document.getElementById('stc-slip'); if (!c) return;
     c.innerHTML = '';
-    const adapter = getAdapter();
-    const lbl = document.createElement('div'); lbl.className = 'stc-section-label'; lbl.textContent = 'Select a Team'; c.appendChild(lbl);
-
-    // MLB-style: one button per team-game entry (a doubleheader team appears twice, G1 / G2).
-    // [FOOTBALL EDIT 5/6] Entries may carry an optional `group` (football: game
-    // date) — grouped entries render under a date header; ungrouped entries
-    // (MLB) render exactly as before in a single grid. Entries may also carry
-    // their own `title` (football: "Away @ Home · time ET" tooltip).
-    if (adapter.usesGameEntries) {
-        const entries = adapter.gameEntries(state.games);
-        if (!entries.length) { c.innerHTML += '<div class="stc-no-games">No games scheduled for today.</div>'; return; }
-        const groups = new Map();
-        entries.forEach(e => { const g = e.group || ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); });
-        // [COLLAPSIBLE DATES] date sections are expandables: the earliest is open by
-        // default, the rest collapsed; selecting a team collapses everything so the
-        // conditions panel lands right under the headers (see onTeamSelected).
-        const hasGroups = [...groups.keys()].some(g => g);
-        if (hasGroups && state.openGroups === null) state.openGroups = new Set([[...groups.keys()].find(g => g)]);
-        groups.forEach((list, g) => {
-            const open = !g || (state.openGroups && state.openGroups.has(g));
-            if (g) {
-                const hd = document.createElement('div'); hd.className = 'stc-section-label stc-day-label stc-day-toggle';
-                const sel = list.find(e => e.key === state.selectedTeam);
-                hd.innerHTML = `<span class="stc-chevron${open ? ' open' : ''}">&#9654;</span> ${g} <span class="stc-day-count">${list.length} teams${sel ? ' · ' + sel.label + ' selected' : ''}</span>`;
-                hd.addEventListener('click', () => {
-                    if (!state.openGroups) state.openGroups = new Set();
-                    if (state.openGroups.has(g)) state.openGroups.delete(g); else state.openGroups.add(g);
-                    renderTeamSelector(c);
-                });
-                c.appendChild(hd);
+    const groups = slipGames();
+    const box = el('div', 'stc-slipbox');
+    const sports = [...new Set(slip.legs.map(l => adapterFor(l.sport).label))];
+    box.appendChild(el('div', 'stc-slipbox-head', `<div class="stc-conditions-title">Your Slip</div>
+        <div class="stc-conditions-count">${slip.legs.length} / ${MAX_LEGS} legs · ${groups.length} game${groups.length !== 1 ? 's' : ''}${sports.length ? ' · ' + escHtml(sports.join(' + ')) : ''}</div>`));
+    if (!groups.length) box.appendChild(el('div', 'stc-empty', 'Your slip is empty. Add a leg to start: pick a sport, then a game, then a player prop or a game line.'));
+    const mixed = sports.length > 1;
+    groups.forEach(({ game, legs }) => {
+        const started = gameStarted(game);
+        const gb = el('div', `stc-game${started ? ' started' : ''}`);
+        const bets = legs.filter(l => l.kind === 'line' || (l.propId !== 'none' && l.scope !== 'dnp')).length;
+        const badge = legs.length > 1 ? `<span class="stc-badge">SGP · ${legs.length} legs</span>` : '<span class="stc-badge stc-badge-muted">Single</span>';
+        gb.appendChild(el('div', 'stc-game-head', `<div class="stc-game-title">${escHtml(gameTitle(game, mixed))}</div><div class="stc-game-when">${escHtml(gameWhen(game))}${started ? ' <span class="stc-group-tag">Started</span>' : ''}</div>${badge}`));
+        legs.forEach(l => {
+            const row = el('div', 'stc-leg');
+            const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(game[l.teamSide].code || game[l.teamSide].name)}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
+            row.appendChild(el('div', 'stc-leg-text', `${team}${legText(l)}`));
+            const acts = el('div', 'stc-leg-acts');
+            if (!started) {
+                const ed = el('button', 'stc-btn stc-btn-secondary stc-btn-sm', 'Edit');
+                ed.addEventListener('click', () => openEdit(l));
+                acts.appendChild(ed);
             }
-            if (!open) return;
-            const dhGrid = document.createElement('div'); dhGrid.className = 'stc-team-grid';
-            list.forEach(e => {
-                const b = document.createElement('button'); b.className = 'stc-team-btn';
-                b.textContent = e.label;
-                b.title = e.title || (adapter.teamNames[e.code] + (e.gameNum ? ` (Game ${e.gameNum})` : ''));
-                if (state.selectedTeam === e.key) b.classList.add('active');
-                b.addEventListener('click', () => onTeamSelected(e.key));
-                dhGrid.appendChild(b);
-            });
-            c.appendChild(dhGrid);
+            const rm = el('button', 'stc-btn-remove', '&#x2715;'); rm.title = 'Remove';
+            rm.addEventListener('click', () => { slip.legs = slip.legs.filter(x => x.id !== l.id); markStale(); renderSlip(); renderBuild(); if (slip.picker) renderPicker(); });
+            acts.appendChild(rm);
+            row.appendChild(acts);
+            gb.appendChild(row);
         });
-        return;
-    }
-
-    const tp = adapter.extractTeamsPlaying(state.games);
-    if (!tp.length) { c.innerHTML += '<div class="stc-no-games">No games scheduled for today.</div>'; return; }
-    // [FULL NAMES] labels are full team names (keys stay abbreviations), sorted by name.
-    // [STARTED-GAME HIDING] adapters with hidesNonPlaying render ONLY teams playing
-    // today whose game hasn't started (WNBA, like MLB/football); the others keep
-    // the full list with non-playing teams greyed out until they're ported.
-    const grid = document.createElement('div'); grid.className = 'stc-team-grid';
-    const codes = adapter.hidesNonPlaying ? tp.slice() : Object.keys(adapter.teamNames);
-    codes.sort((x, y) => String(adapter.teamNames[x] || x).localeCompare(String(adapter.teamNames[y] || y))).forEach(a => {
-        const btn = document.createElement('button'); btn.className = 'stc-team-btn'; btn.textContent = adapter.teamNames[a] || a;
-        btn.title = adapter.matchupLabel ? adapter.matchupLabel(a) : adapter.teamNames[a];
-        if (!tp.includes(a)) btn.classList.add('disabled');
-        else { if (state.selectedTeam === a) btn.classList.add('active'); btn.addEventListener('click', () => onTeamSelected(a)); }
-        grid.appendChild(btn);
+        if (started) gb.appendChild(el('div', 'stc-odds-note', 'This game has started. Its legs are left out of a Build.'));
+        else if (!bets) gb.appendChild(el('div', 'stc-odds-note', 'Conditions only: nothing here is a bet.'));
+        box.appendChild(gb);
     });
-    c.appendChild(grid);
-}
-
-// ============================================================
-// TEAM SELECTED
-// ============================================================
-async function onTeamSelected(team) {
-    const adapter = getAdapter();
-    state.selectedTeam = team; state.conditions = []; state.results = null;
-    if (state.openGroups) state.openGroups = new Set();   // [COLLAPSIBLE DATES] collapse all on select
-    renderTeamSelector(document.getElementById('stc-team-section'));
-    const cs = document.getElementById('stc-conditions-section');
-    if (adapter.usesGameEntries && cs.scrollIntoView) cs.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    const teamLabel = adapter.displayLabel ? adapter.displayLabel(team) : adapter.teamNames[team];
-    cs.innerHTML = `<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Loading ${teamLabel} roster...</div></div>`;
-    document.getElementById('stc-results-section').innerHTML = '';
-    try {
-        state.roster = await adapter.fetchRoster(team);
-        addCondition(); renderConditionsPanel(cs);
-    } catch (e) { cs.innerHTML = '<div class="stc-error">Failed to load roster.</div>'; }
-}
-
-// ============================================================
-// CONDITION STATE
-// ============================================================
-function addCondition() {
-    if (state.conditions.length >= CONFIG.MAX_CONDITIONS) return;
-    state.conditions.push({ id: Date.now() + Math.random(), player: null, scope: 'all', propId: null, propDef: null, direction: null, value: null });
-}
-function removeCondition(id) { state.conditions = state.conditions.filter(c => c.id !== id); renderConditionsPanel(document.getElementById('stc-conditions-section')); }
-
-function getExistingScopeForPlayer(displayName, excludeId) {
-    for (const c of state.conditions) {
-        if (c.id !== excludeId && c.player?.displayName === displayName) return c.scope;
+    const actions = el('div', 'stc-actions');
+    const add = el('button', 'stc-btn stc-btn-add-leg', '+ Add Leg');
+    add.disabled = !canAddLeg();
+    add.title = canAddLeg() ? 'Pick a sport, a game, then a bet' : `The slip holds ${MAX_LEGS} legs`;
+    add.addEventListener('click', () => openPicker());
+    actions.appendChild(add);
+    const build = el('button', 'stc-btn stc-btn-primary', slip.building ? 'Building...' : 'Build');
+    build.id = 'stc-build-btn';
+    build.disabled = slip.building || !slip.legs.some(l => !gameStarted(l.game));
+    build.addEventListener('click', onBuild);
+    actions.appendChild(build);
+    if (slip.legs.length) {
+        const clr = el('button', 'stc-btn stc-btn-secondary', 'Clear');
+        clr.addEventListener('click', () => { slip.legs = []; slip.build = null; renderSlip(); renderBuild(); if (slip.picker) renderPicker(); });
+        actions.appendChild(clr);
     }
-    return null;
+    box.appendChild(actions);
+    c.appendChild(box);
 }
 
-function syncScopeForPlayer(displayName, newScope) {
-    const adapter = getAdapter();
-    state.conditions.forEach(c => {
-        if (c.player?.displayName === displayName) {
-            c.scope = newScope;
-            if (newScope === 'dnp') {
-                c.propId = 'does_not_play'; c.propDef = adapter.injuredProp;
-                c.direction = null; c.value = null;
+// ============================================================
+// ADD LEG PICKER: sport -> game -> bet
+// ============================================================
+function openPicker() {
+    if (!canAddLeg()) return;
+    slip.picker = { step: 'sport' };
+    renderPicker();
+    const p = document.getElementById('stc-picker'); if (p && p.scrollIntoView) p.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function closePicker() { slip.picker = null; renderPicker(); }
+function openEdit(l) {
+    slip.picker = { step: 'bet', sport: l.sport, game: l.game, tab: l.kind === 'line' ? 'line' : 'prop', teamSide: l.teamSide || 'away', editId: l.id,
+        draft: l.kind === 'prop' ? { player: l.player, scope: l.scope, propId: l.propId, propDef: l.propDef, direction: l.direction, value: l.value } : null };
+    renderPicker();
+    const p = document.getElementById('stc-picker'); if (p && p.scrollIntoView) p.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function renderPicker() {
+    const c = document.getElementById('stc-picker'); if (!c) return;
+    c.innerHTML = '';
+    const pk = slip.picker; if (!pk) return;
+    const box = el('div', 'stc-picker');
+    const head = el('div', 'stc-picker-head');
+    const crumbs = [];
+    if (pk.sport) crumbs.push(adapterFor(pk.sport).label);
+    if (pk.game) crumbs.push(`${pk.game.away.name} @ ${pk.game.home.name}`);
+    head.appendChild(el('div', 'stc-conditions-title', pk.editId ? 'Edit Leg' : `Add Leg${crumbs.length ? ' &mdash; ' + escHtml(crumbs.join(' · ')) : ''}`));
+    const x = el('button', 'stc-btn-remove', '&#x2715;'); x.title = 'Close'; x.addEventListener('click', closePicker);
+    head.appendChild(x);
+    box.appendChild(head);
+    const body = el('div', 'stc-picker-body');
+    box.appendChild(body);
+    c.appendChild(box);
+    if (pk.step === 'sport') renderSportStep(body);
+    else if (pk.step === 'game') renderGameStep(body);
+    else renderBetStep(body);
+}
+
+function backLink(label, fn) { const b = el('button', 'stc-back', `&#8592; ${escHtml(label)}`); b.addEventListener('click', fn); return b; }
+
+function renderSportStep(body) {
+    body.appendChild(el('div', 'stc-section-label', 'Sport'));
+    const grid = el('div', 'stc-team-grid stc-sport-grid');
+    getVisibleSports().forEach(s => {
+        const ctx = sportCtx[s];
+        const games = ctx?.status === 'ready' ? gamesFor(s) : [];
+        const b = el('button', 'stc-team-btn stc-sport-btn');
+        const sub = !ctx || ctx.status === 'loading' ? 'Loading…' : ctx.status === 'error' ? 'Unavailable' : games.length ? `${games.length} game${games.length !== 1 ? 's' : ''}` : 'No games left';
+        b.innerHTML = `${escHtml(SPORT_LABELS[s] || s.toUpperCase())}<span class="stc-sub">${sub}</span>`;
+        if (!games.length) b.classList.add('disabled');
+        else b.addEventListener('click', () => { slip.picker = { step: 'game', sport: s }; renderPicker(); });
+        grid.appendChild(b);
+    });
+    body.appendChild(grid);
+}
+
+function renderGameStep(body) {
+    const pk = slip.picker;
+    body.appendChild(backLink('Sports', () => { slip.picker = { step: 'sport' }; renderPicker(); }));
+    const games = gamesFor(pk.sport);
+    if (!games.length) { body.appendChild(el('div', 'stc-no-games', 'No games left today.')); return; }
+    const inSlip = new Set(slipGames().map(g => g.game.id));
+    const days = new Map();
+    games.forEach(g => { const d = g.day || ''; if (!days.has(d)) days.set(d, []); days.get(d).push(g); });
+    const multiDay = [...days.keys()].filter(Boolean).length > 1;
+    days.forEach((list, d) => {
+        body.appendChild(el('div', 'stc-section-label stc-day-label', multiDay || d ? escHtml(d || 'Upcoming') : 'Game'));
+        const grid = el('div', 'stc-game-grid');
+        list.forEach(g => {
+            const b = el('button', 'stc-team-btn stc-game-btn', `<span>${escHtml(g.away.name)} @ ${escHtml(g.home.name)}${g.tag ? ` (${escHtml(g.tag)})` : ''}</span><span class="stc-sub">${escHtml(g.time || '')}${inSlip.has(g.id) ? ' · in slip' : ''}</span>`);
+            if (inSlip.has(g.id)) b.classList.add('in-slip-game');
+            if (!canAddGame(g)) { b.classList.add('disabled'); b.title = `The slip holds ${MAX_GAMES} games`; }
+            else b.addEventListener('click', () => { slip.picker = { step: 'bet', sport: pk.sport, game: g, tab: 'prop', teamSide: 'away' }; renderPicker(); });
+            grid.appendChild(b);
+        });
+        body.appendChild(grid);
+    });
+}
+
+function renderBetStep(body) {
+    const pk = slip.picker;
+    if (!pk.editId) body.appendChild(backLink('Games', () => { slip.picker = { step: 'game', sport: pk.sport }; renderPicker(); }));
+    body.appendChild(el('div', 'stc-picker-game', `${escHtml(gameTitle(pk.game))} <span>${escHtml(gameWhen(pk.game))}</span>`));
+    if (!pk.editId) {
+        const tabs = el('div', 'stc-sport-tabs stc-bet-tabs');
+        [['prop', 'Player Prop'], ['line', 'Game Line']].forEach(([id, label]) => {
+            const t = el('button', `stc-sport-tab${pk.tab === id ? ' active' : ''}`, label);
+            t.addEventListener('click', () => { pk.tab = id; renderPicker(); });
+            tabs.appendChild(t);
+        });
+        body.appendChild(tabs);
+    }
+    if (pk.tab === 'line') renderLineForm(body); else renderPropForm(body);
+}
+
+// ---- Player prop form ----
+function renderPropForm(body) {
+    const pk = slip.picker, g = pk.game, a = adapterFor(pk.sport);
+    if (!pk.editId) {
+        const tt = el('div', 'stc-team-toggle');
+        ['away', 'home'].forEach(side => {
+            const b = el('button', `stc-team-btn${pk.teamSide === side ? ' active' : ''}`, escHtml(g[side].name));
+            b.addEventListener('click', () => { if (pk.teamSide !== side) { pk.teamSide = side; pk.draft = null; renderPicker(); } });
+            tt.appendChild(b);
+        });
+        body.appendChild(tt);
+    }
+    const holder = el('div', 'stc-leg-form-wrap');
+    body.appendChild(holder);
+    holder.innerHTML = '<div class="stc-loading"><div class="stc-spinner"></div></div>';
+    const side = pk.teamSide, teamKey = g[side].key;
+    rosterFor(pk.sport, teamKey).then(roster => {
+        if (slip.picker !== pk || pk.teamSide !== side) return;
+        holder.innerHTML = '';
+        if (!roster || !roster.length) { holder.appendChild(el('div', 'stc-no-games', 'No roster posted for this team yet.')); return; }
+        if (!pk.draft) pk.draft = { player: null, scope: 'all', propId: null, propDef: null, direction: null, value: null };
+        const others = teamLegs(g, side, pk.editId);
+        if (!pk.editId && others.length >= MAX_LEGS_PER_TEAM) { holder.appendChild(el('div', 'stc-odds-partial', `This team already has ${MAX_LEGS_PER_TEAM} legs, the most the backtest takes for one team.`)); return; }
+        holder.appendChild(renderLegForm(pk.draft, roster, a, others, () => renderPicker()));
+        const acts = el('div', 'stc-actions');
+        const ok = el('button', 'stc-btn stc-btn-primary', pk.editId ? 'Save Leg' : 'Add to Slip');
+        ok.disabled = !draftValid(pk.draft, a);
+        ok.id = 'stc-add-btn';
+        ok.addEventListener('click', () => {
+            if (!draftValid(pk.draft, a)) return;
+            if (pk.editId) {
+                const i = slip.legs.findIndex(l => l.id === pk.editId);
+                if (i >= 0) { const nl = makePropLeg(g, side, pk.draft); nl.id = pk.editId; slip.legs[i] = nl; syncPlayerScope(nl); }
+                slip.picker = null;
+            } else {
+                const nl = makePropLeg(g, side, pk.draft);
+                slip.legs.push(nl); syncPlayerScope(nl);
+                pk.draft = null;   // stay on this game for the next leg
+                if (!canAddLeg()) slip.picker = null;
             }
-            if (newScope !== 'dnp' && c.propId === 'does_not_play') {
-                c.propId = null; c.propDef = null; c.direction = null; c.value = null;
-            }
-        }
+            markStale(); renderSlip(); renderPicker(); renderBuild();
+        });
+        acts.appendChild(ok);
+        if (!pk.editId) acts.appendChild(el('span', 'stc-hint', 'Legs from this game are grouped into one SGP.'));
+        holder.appendChild(acts);
+    }).catch(() => { if (slip.picker === pk) holder.innerHTML = '<div class="stc-error">Failed to load roster.</div>'; });
+}
+
+// One player keeps one scope across his legs in a game (the engine scopes by player).
+function syncPlayerScope(leg) {
+    slip.legs.forEach(l => {
+        if (l.id === leg.id || l.kind !== 'prop' || l.game.id !== leg.game.id || l.player?.displayName !== leg.player?.displayName) return;
+        l.scope = leg.scope;
     });
 }
 
-function isPropUsed(excludeId, playerName, propId) {
-    return state.conditions.some(c => c.id !== excludeId && c.player?.displayName === playerName && c.propId === propId);
+function draftValid(d, a) {
+    if (!d || !d.player) return false;
+    if (d.scope === 'dnp' || d.propId === 'none') return true;
+    if (!d.propDef) return false;
+    if (a.isBinaryProp(d.propDef)) return d.direction === 'yes' || d.direction === 'no';
+    return d.value !== null && d.value !== undefined && d.value !== '' && (d.direction === 'gte' || d.direction === 'lt');
 }
 
-function isPlayerLocked(displayName, excludeId) {
-    return state.conditions.some(c => c.id !== excludeId && c.player?.displayName === displayName &&
-        (c.propId === 'none' || c.scope === 'dnp'));
-}
+function renderLegForm(d, roster, a, others, rerender) {
+    const row = el('div', 'stc-condition-row stc-leg-form');
+    const existing = name => others.find(l => l.player?.displayName === name);
+    const locked = name => others.some(l => l.player?.displayName === name && (l.propId === 'none' || l.scope === 'dnp'));
+    const used = (name, propId) => others.some(l => l.player?.displayName === name && l.propId === propId);
 
-function validateConditions() {
-    const adapter = getAdapter();
-    if (!state.conditions.length) return false;
-    return state.conditions.every(c => {
-        if (!c.player) return false;
-        if (c.scope === 'dnp') return true;
-        if (c.propId === 'none') return true;
-        if (!c.propDef) return false;
-        if (adapter.isBinaryProp(c.propDef)) return c.direction === 'yes' || c.direction === 'no';
-        return (c.value !== null && c.value !== undefined && c.value !== '') && (c.direction === 'gte' || c.direction === 'lt');
-    });
-}
-
-// ============================================================
-// RENDER CONDITIONS
-// ============================================================
-function renderConditionsPanel(container) {
-    const adapter = getAdapter();
-    container.innerHTML = '';
-    const panel = document.createElement('div'); panel.className = 'stc-conditions-panel';
-    const hdr = document.createElement('div'); hdr.className = 'stc-conditions-header';
-    const selLabel = adapter.displayLabel ? adapter.displayLabel(state.selectedTeam) : adapter.teamNames[state.selectedTeam];
-    hdr.innerHTML = `<div class="stc-conditions-title">${selLabel} — Conditions</div><div class="stc-conditions-count">${state.conditions.length} / ${CONFIG.MAX_CONDITIONS}</div>`;
-    panel.appendChild(hdr);
-    state.conditions.forEach((c, i) => panel.appendChild(renderConditionRow(c, i)));
-    if (state.conditions.length < CONFIG.MAX_CONDITIONS) {
-        const addBtn = document.createElement('button'); addBtn.className = 'stc-btn stc-btn-add'; addBtn.textContent = '+ Add Condition';
-        addBtn.addEventListener('click', () => { addCondition(); renderConditionsPanel(container); });
-        panel.appendChild(addBtn);
-    }
-    const actions = document.createElement('div'); actions.className = 'stc-actions';
-    const checkBtn = document.createElement('button'); checkBtn.className = 'stc-btn stc-btn-primary'; checkBtn.textContent = 'Check'; checkBtn.id = 'stc-check-btn';
-    checkBtn.disabled = !validateConditions(); checkBtn.addEventListener('click', onCheckClicked); actions.appendChild(checkBtn);
-    const resetBtn = document.createElement('button'); resetBtn.className = 'stc-btn stc-btn-secondary'; resetBtn.textContent = 'Reset All';
-    resetBtn.addEventListener('click', () => { state.conditions = []; state.results = null; addCondition(); renderConditionsPanel(container); document.getElementById('stc-results-section').innerHTML = ''; });
-    actions.appendChild(resetBtn); panel.appendChild(actions); container.appendChild(panel);
-}
-
-function renderConditionRow(cond, index) {
-    const adapter = getAdapter();
-    const row = document.createElement('div'); row.className = 'stc-condition-row';
-    const isDNP = cond.scope === 'dnp';
-
-    // Row number
-    row.appendChild(Object.assign(document.createElement('span'), { className: 'stc-row-number', textContent: `${index + 1}` }));
-
-    // Player dropdown
-    const playerSel = document.createElement('select'); playerSel.className = 'stc-select stc-select-player';
-    playerSel.innerHTML = '<option value="">Player</option>';
-    const groups = adapter.getRosterGroups(state.roster);
-    Object.entries(groups).forEach(([gName, players]) => {
+    const ps = el('select', 'stc-select stc-select-player');
+    ps.innerHTML = '<option value="">Player</option>';
+    Object.entries(a.getRosterGroups(roster)).forEach(([gName, players]) => {
         if (!players.length) return;
         const og = document.createElement('optgroup'); og.label = gName;
         players.forEach(p => {
-            const opt = document.createElement('option'); opt.value = p.displayName;
-            const locked = isPlayerLocked(p.displayName, cond.id);
-            if (locked) { opt.disabled = true; opt.textContent = `${p.displayName} (locked)`; }
-            else { opt.textContent = p.displayName; }
-            if (cond.player?.displayName === p.displayName) opt.selected = true;
-            og.appendChild(opt);
+            const o = document.createElement('option'); o.value = p.displayName;
+            if (locked(p.displayName)) { o.disabled = true; o.textContent = `${p.displayName} (locked)`; } else o.textContent = p.displayName;
+            if (d.player?.displayName === p.displayName) o.selected = true;
+            og.appendChild(o);
         });
-        playerSel.appendChild(og);
+        ps.appendChild(og);
     });
-    playerSel.addEventListener('change', e => {
-        const p = state.roster.find(r => r.displayName === e.target.value);
-        cond.player = p || null;
-        if (p?.isInjured) {
-            cond.scope = 'dnp'; cond.propId = 'does_not_play'; cond.propDef = adapter.injuredProp; cond.direction = null; cond.value = null;
-        } else if (p) {
-            if (cond.scope === 'dnp') { cond.scope = 'all'; cond.propId = null; cond.propDef = null; cond.direction = null; cond.value = null; }
-            const es = getExistingScopeForPlayer(p.displayName, cond.id);
-            if (es) {
-                cond.scope = es;
-                if (es === 'dnp') { cond.propId = 'does_not_play'; cond.propDef = adapter.injuredProp; cond.direction = null; cond.value = null; }
-            } else {
-                const allowed = adapter.getScopeOptionsForPlayer(p);
-                if (!allowed.some(s => s.id === cond.scope)) cond.scope = allowed[0]?.id || 'all';
-            }
+    ps.addEventListener('change', e => {
+        const p = roster.find(r => r.displayName === e.target.value) || null;
+        d.player = p;
+        if (p?.isInjured) { d.scope = 'dnp'; d.propId = 'does_not_play'; d.propDef = a.injuredProp; d.direction = null; d.value = null; }
+        else if (p) {
+            if (d.scope === 'dnp') { d.scope = 'all'; d.propId = null; d.propDef = null; d.direction = null; d.value = null; }
+            const ex = existing(p.displayName);
+            if (ex) d.scope = ex.scope;
+            const allowed = a.getScopeOptionsForPlayer(p);
+            if (!allowed.some(s => s.id === d.scope)) d.scope = allowed[0]?.id || 'all';
+            if (d.scope === 'dnp') { d.propId = 'does_not_play'; d.propDef = a.injuredProp; d.direction = null; d.value = null; }
         }
-        renderConditionsPanel(document.getElementById('stc-conditions-section'));
+        rerender();
     });
-    row.appendChild(playerSel);
-
-    if (cond.player) {
-        // Scope dropdown
-        const scopeOpts = adapter.getScopeOptionsForPlayer(cond.player);
-        if (scopeOpts.length > 0) {
-            const scopeSel = document.createElement('select'); scopeSel.className = 'stc-select stc-select-scope';
-            scopeOpts.forEach(s => {
-                const o = document.createElement('option'); o.value = s.id; o.textContent = s.label;
-                if (cond.scope === s.id) o.selected = true;
-                scopeSel.appendChild(o);
+    row.appendChild(ps);
+    if (d.player) {
+        const scopes = a.getScopeOptionsForPlayer(d.player);
+        if (scopes.length) {
+            const ss = el('select', 'stc-select stc-select-scope');
+            scopes.forEach(s => { const o = document.createElement('option'); o.value = s.id; o.textContent = s.label; if (d.scope === s.id) o.selected = true; ss.appendChild(o); });
+            ss.addEventListener('change', e => {
+                d.scope = e.target.value;
+                if (d.scope === 'dnp') { d.propId = 'does_not_play'; d.propDef = a.injuredProp; d.direction = null; d.value = null; }
+                else if (d.propId === 'does_not_play' || d.propId === 'dnp') { d.propId = null; d.propDef = null; d.direction = null; d.value = null; }
+                rerender();
             });
-            scopeSel.addEventListener('change', e => {
-                syncScopeForPlayer(cond.player.displayName, e.target.value);
-                renderConditionsPanel(document.getElementById('stc-conditions-section'));
-            });
-            row.appendChild(scopeSel);
+            row.appendChild(ss);
         }
-
-        // If NOT DNP scope, show prop/direction/value
-        if (!isDNP) {
-            // Prop dropdown
-            const propSel = document.createElement('select'); propSel.className = 'stc-select stc-select-condition';
-            propSel.innerHTML = '<option value="">Prop</option>';
-            adapter.allProps.forEach(p => {
-                const opt = document.createElement('option');
-                if (p.type === 'separator') { opt.disabled = true; opt.textContent = p.label; }
+        if (d.scope !== 'dnp') {
+            const pr = el('select', 'stc-select stc-select-condition');
+            pr.innerHTML = '<option value="">Prop</option>';
+            a.allProps.forEach(p => {
+                const o = document.createElement('option');
+                if (p.type === 'separator') { o.disabled = true; o.textContent = p.label; }
                 else {
-                    opt.value = p.id; opt.textContent = p.label;
-                    if (cond.propId === p.id) opt.selected = true;
-                    if (isPropUsed(cond.id, cond.player?.displayName, p.id)) { opt.disabled = true; opt.textContent = `${p.label} (used)`; }
+                    o.value = p.id; o.textContent = p.label + (p.oddsProp === null ? ' (no market)' : '');
+                    if (d.propId === p.id) o.selected = true;
+                    if (used(d.player.displayName, p.id)) { o.disabled = true; o.textContent = `${p.label} (in slip)`; }
                 }
-                propSel.appendChild(opt);
+                pr.appendChild(o);
             });
-            propSel.addEventListener('change', e => {
-                cond.propId = e.target.value; cond.propDef = adapter.findPropDef(e.target.value);
-                if (cond.propId === 'none') { cond.direction = null; cond.value = null; }
-                else if (cond.propDef) {
-                    cond.direction = adapter.getDefaultDirection(cond.propDef);
-                    cond.value = null;
-                } else { cond.direction = null; cond.value = null; }
-                renderConditionsPanel(document.getElementById('stc-conditions-section'));
+            pr.addEventListener('change', e => {
+                d.propId = e.target.value; d.propDef = a.findPropDef(e.target.value);
+                if (d.propId === 'none' || !d.propDef) { d.direction = null; d.value = null; }
+                else { d.direction = a.getDefaultDirection(d.propDef); d.value = null; }
+                rerender();
             });
-            row.appendChild(propSel);
-
-            // Direction + value (not for None)
-            if (cond.propDef && cond.propId !== 'none') {
-                const isBin = adapter.isBinaryProp(cond.propDef);
-                if (!isBin) {
-                    // Numeric: ≥ / < direction + value input
-                    const dirSel = document.createElement('select'); dirSel.className = 'stc-select stc-select-direction';
-                    dirSel.innerHTML = `<option value="gte" ${cond.direction === 'gte' ? 'selected' : ''}>≥</option><option value="lt" ${cond.direction === 'lt' ? 'selected' : ''}>&lt;</option>`;
-                    dirSel.addEventListener('change', e => { cond.direction = e.target.value; }); row.appendChild(dirSel);
-
-                    const valIn = document.createElement('input'); valIn.type = 'number'; valIn.className = 'stc-input stc-input-value';
-                    valIn.min = 0; valIn.max = adapter.maxStatValue; valIn.placeholder = '0';
-                    if (cond.value !== null && cond.value !== undefined) valIn.value = cond.value;
-                    valIn.addEventListener('input', e => {
-                        let v = parseInt(e.target.value);
-                        if (isNaN(v) || v < 0) v = 0;
-                        if (v > adapter.maxStatValue) v = adapter.maxStatValue;
-                        cond.value = v; e.target.value = v || '';
+            row.appendChild(pr);
+            if (d.propDef && d.propId !== 'none') {
+                const refresh = () => { const b = document.getElementById('stc-add-btn'); if (b) b.disabled = !draftValid(d, a); };
+                if (!a.isBinaryProp(d.propDef)) {
+                    const ds = el('select', 'stc-select stc-select-direction');
+                    ds.innerHTML = `<option value="gte" ${d.direction === 'gte' ? 'selected' : ''}>≥</option><option value="lt" ${d.direction === 'lt' ? 'selected' : ''}>&lt;</option>`;
+                    ds.addEventListener('change', e => { d.direction = e.target.value; refresh(); });
+                    row.appendChild(ds);
+                    const vi = el('input', 'stc-input stc-input-value'); vi.type = 'number'; vi.min = 0; vi.max = a.maxStatValue; vi.placeholder = '0';
+                    if (d.value !== null && d.value !== undefined) vi.value = d.value;
+                    vi.addEventListener('input', e => {
+                        let v = parseInt(e.target.value, 10);
+                        if (isNaN(v) || v < 0) v = e.target.value === '' ? null : 0;
+                        if (v != null && v > a.maxStatValue) v = a.maxStatValue;
+                        d.value = v; refresh();
                     });
-                    valIn.addEventListener('change', () => { const b = document.getElementById('stc-check-btn'); if (b) b.disabled = !validateConditions(); });
-                    row.appendChild(valIn);
+                    row.appendChild(vi);
                 } else {
-                    // Binary: Yes / No
-                    const dirSel = document.createElement('select'); dirSel.className = 'stc-select stc-select-direction';
-                    dirSel.innerHTML = `<option value="yes" ${cond.direction === 'yes' ? 'selected' : ''}>Yes</option><option value="no" ${cond.direction === 'no' ? 'selected' : ''}>No</option>`;
-                    dirSel.addEventListener('change', e => { cond.direction = e.target.value; }); row.appendChild(dirSel);
+                    const ds = el('select', 'stc-select stc-select-direction');
+                    ds.innerHTML = `<option value="yes" ${d.direction === 'yes' ? 'selected' : ''}>Yes</option><option value="no" ${d.direction === 'no' ? 'selected' : ''}>No</option>`;
+                    ds.addEventListener('change', e => { d.direction = e.target.value; refresh(); });
+                    row.appendChild(ds);
                 }
             }
         }
     }
-
-    const rmBtn = document.createElement('button'); rmBtn.className = 'stc-btn-remove'; rmBtn.innerHTML = '&#x2715;'; rmBtn.title = 'Remove';
-    rmBtn.addEventListener('click', () => removeCondition(cond.id)); row.appendChild(rmBtn);
     return row;
 }
 
-// ============================================================
-// CHECK
-// ============================================================
-async function onCheckClicked() {
-    if (!validateConditions()) return;
-    const adapter = getAdapter();
-    const rs = document.getElementById('stc-results-section');
-    const btn = document.getElementById('stc-check-btn');
-    btn.disabled = true; btn.textContent = 'Checking...';
-    rs.innerHTML = `<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Analyzing game logs...</div></div>`;
-    try {
-        const results = await adapter.runCheck(state.conditions, state.selectedTeam);
-        state.results = results;
-        if (results.error) rs.innerHTML = `<div class="stc-error">${results.error}</div>`;
-        else renderResults(rs, results);
-    } catch (e) { console.error('Check error:', e); rs.innerHTML = '<div class="stc-error">An error occurred. Please try again.</div>'; }
-    finally { btn.disabled = false; btn.textContent = 'Check'; }
+// ---- Game line form: every posted line for the game, best price + EV at the ticked books ----
+function renderLineForm(body) {
+    const pk = slip.picker, g = pk.game;
+    const holder = el('div', 'stc-lines');
+    body.appendChild(holder);
+    holder.innerHTML = '<div class="stc-loading"><div class="stc-spinner"></div></div>';
+    fetchGameOdds(g.sport, [g.home.name], slip.books).then(rows => {
+        if (slip.picker !== pk || pk.tab !== 'line') return;
+        holder.innerHTML = '';
+        const opts = gameLineOptions(rows || [], g);
+        if (!opts.length) { holder.appendChild(el('div', 'stc-no-games', 'No game lines posted for this game at the selected books.')); return; }
+        const editing = pk.editId ? slip.legs.find(l => l.id === pk.editId) : null;
+        const inGame = slip.legs.filter(l => l.kind === 'line' && l.game.id === g.id && l.id !== pk.editId);
+        let market = '';
+        opts.forEach(o => {
+            if (o.market !== market) { market = o.market; holder.appendChild(el('div', 'stc-section-label stc-day-label', escHtml(market))); }
+            const taken = inGame.some(l => l.market === o.market);
+            const isCur = editing && editing.market === o.market && editing.side === o.side && String(editing.line) === String(o.line);
+            const b = el('button', `stc-line-opt${isCur ? ' active' : ''}`,
+                `<span class="stc-line-label">${escHtml(lineLabel(o))}</span><span class="stc-line-price">${fmtAmerican(o.bestOdds)} <span>${escHtml(o.bestBook)}</span></span>${o.ev != null ? `<span class="stc-ev${o.ev > 0 ? ' pos' : ''}">EV ${fmtEv(o.ev)}</span>` : '<span class="stc-ev"></span>'}`);
+            if (taken) { b.disabled = true; b.title = `The slip already has a ${o.market.toLowerCase()} for this game`; }
+            else if (!editing && !canAddLeg()) b.disabled = true;
+            else b.addEventListener('click', () => {
+                const nl = makeLineLeg(g, o);
+                if (editing) { nl.id = editing.id; slip.legs[slip.legs.findIndex(l => l.id === editing.id)] = nl; slip.picker = null; }
+                else { slip.legs.push(nl); if (!canAddLeg()) slip.picker = null; }
+                markStale(); renderSlip(); renderPicker(); renderBuild();
+            });
+            holder.appendChild(b);
+        });
+        holder.appendChild(el('div', 'stc-odds-note', 'Best price and best EV % across the selected books. One moneyline, one spread and one total per game.'));
+    }).catch(() => { if (slip.picker === pk) holder.innerHTML = '<div class="stc-error">Game lines are unavailable right now.</div>'; });
 }
 
 // ============================================================
-// RESULTS (shared rendering for all sports)
+// BUILD
 // ============================================================
-function renderResults(container, results) {
-    container.innerHTML = '';
-    // [FOOTBALL EDIT 6/6] the "recent" window label comes from the adapter
-    // (football = "Last 5 Games"); every other sport keeps "Last 30 Days".
-    const recentLabel = getAdapter().recentLabel || 'Last 30 Days';
-    const w = document.createElement('div'); w.className = 'stc-results';
-    const combined = document.createElement('div'); combined.className = 'stc-results-combined';
-    combined.innerHTML = `
-        <div class="stc-results-combined-title">Combined Result &mdash; All ${results.conditionCount} Condition${results.conditionCount > 1 ? 's' : ''} Met</div>
-        <div class="stc-result-stats">
-            <div class="stc-result-stat"><div class="stc-result-stat-label">Eligible Games</div><div class="stc-result-stat-value">${results.combined.rate}%</div><div class="stc-result-stat-detail">${results.combined.hits} of ${results.combined.eligible} games</div></div>
-            <div class="stc-result-stat"><div class="stc-result-stat-label">${recentLabel}</div><div class="stc-result-stat-value">${results.combined.last30Rate}%</div><div class="stc-result-stat-detail">${results.combined.last30Hits} of ${results.combined.last30Eligible} games</div></div>
-            <div class="stc-result-stat stc-result-stat-muted"><div class="stc-result-stat-label">Team Games</div><div class="stc-result-stat-value">${results.teamGames.season}</div><div class="stc-result-stat-detail">${results.teamGames.last30} in ${recentLabel.toLowerCase()}</div></div>
-        </div>`;
-    if (results.combined.dates?.length > 0) {
-        const toggle = document.createElement('div'); toggle.className = 'stc-dates-toggle';
-        toggle.innerHTML = `<span class="stc-chevron">&#9654;</span> Show ${results.combined.dates.length} qualifying game date${results.combined.dates.length !== 1 ? 's' : ''}`;
-        const dl = document.createElement('div'); dl.className = 'stc-dates-list';
-        dl.innerHTML = results.combined.dates.map(d => `<span>${d}</span>`).join('');
-        toggle.addEventListener('click', () => { const o = dl.classList.toggle('open'); toggle.querySelector('.stc-chevron').classList.toggle('open', o); });
-        combined.appendChild(toggle); combined.appendChild(dl);
-    }
-    w.appendChild(combined);
+async function onBuild() {
+    const legs = slip.legs.filter(l => !gameStarted(l.game));
+    if (!legs.length || slip.building) return;
+    slip.building = true; renderSlip();
+    const out = document.getElementById('stc-build');
+    out.innerHTML = '<div class="stc-loading"><div class="stc-spinner"></div><div style="margin-top:10px;">Backtesting and pulling prices...</div></div>';
+    const books = slip.books.slice();
+    const errors = [];
+    try {
+        // Games in slip order; within a game, the prop legs split by team.
+        const games = [];
+        legs.forEach(l => { let g = games.find(x => x.game.id === l.game.id); if (!g) games.push(g = { game: l.game, legs: [], teams: {} }); g.legs.push(l); });
 
-    if (results.individual?.length > 1) {
-        const indiv = document.createElement('div'); indiv.className = 'stc-results-individual';
-        const title = document.createElement('div'); title.className = 'stc-results-individual-title';
-        title.innerHTML = '<span class="stc-chevron open">&#9654;</span> Individual Condition Breakdowns';
-        const body = document.createElement('div'); body.id = 'stc-individual-body';
-        const hRow = document.createElement('div'); hRow.className = 'stc-individual-row'; hRow.style.borderBottom = '2px solid var(--stc-border)';
-        hRow.innerHTML = `<div class="stc-individual-label" style="font-weight:600;color:var(--stc-text-muted);font-size:11px;">CONDITION</div>
-            <div class="stc-individual-values"><div class="stc-individual-season" style="font-weight:600;color:var(--stc-text-muted);font-size:11px;">SEASON</div>
-            <div class="stc-individual-last30" style="font-weight:600;color:var(--stc-text-muted);font-size:11px;">${recentLabel.toUpperCase()}</div></div>`;
-        body.appendChild(hRow);
-        results.individual.forEach(r => {
-            const row = document.createElement('div'); row.className = 'stc-individual-row';
-            row.innerHTML = `<div class="stc-individual-label"><strong>${r.playerName}</strong> &mdash; ${r.description}</div>
-                <div class="stc-individual-values">
-                    <div class="stc-individual-season"><div class="stc-rate">${r.seasonRate}%</div><div class="stc-detail">${r.seasonHits} / ${r.seasonEligible}</div></div>
-                    <div class="stc-individual-last30"><div class="stc-rate">${r.last30Rate}%</div><div class="stc-detail">${r.last30Hits} / ${r.last30Eligible}</div></div></div>`;
-            body.appendChild(row);
+        // 1. Backtests (queued: one adapter at a time).
+        const checks = [];
+        games.forEach(G => ['away', 'home'].forEach(side => {
+            const tl = G.legs.filter(l => l.kind === 'prop' && l.teamSide === side);
+            if (!tl.length) return;
+            const sport = G.game.sport, key = G.game[side].key;
+            checks.push(rosterFor(sport, key).then(roster => inSport(sport, a => { state.roster = roster || []; return a.runCheck(tl, key); }))
+                .then(r => { G.teams[side] = { legs: tl, results: r }; })
+                .catch(e => { console.error('Check error:', e); G.teams[side] = { legs: tl, results: { error: 'Backtest failed.' } }; }));
+        }));
+
+        // 2. Odds: one prop read and one game-line read per sport.
+        const bySport = new Map();
+        legs.forEach(l => { if (!bySport.has(l.sport)) bySport.set(l.sport, []); bySport.get(l.sport).push(l); });
+        const propRows = {}, lineRows = {};
+        const reads = [];
+        bySport.forEach((ls, sport) => {
+            const names = ls.filter(l => l.kind === 'prop').map(l => l.player?.cleanName || l.player?.displayName || '');
+            if (names.length) reads.push(fetchPropOdds(sport, names, books).then(r => { propRows[sport] = r; }).catch(e => { console.warn('Prop odds unavailable', e); propRows[sport] = null; errors.push(`${adapterFor(sport).label} player-prop odds are unavailable right now.`); }));
+            const homes = [...new Set(ls.filter(l => l.kind === 'line').map(l => l.game.home.name))];
+            if (homes.length) reads.push(fetchGameOdds(sport, homes, books).then(r => { lineRows[sport] = r; }).catch(e => { console.warn('Game odds unavailable', e); lineRows[sport] = null; errors.push(`${adapterFor(sport).label} game-line odds are unavailable right now.`); }));
         });
-        title.addEventListener('click', () => { const v = body.style.display !== 'none'; body.style.display = v ? 'none' : 'block'; title.querySelector('.stc-chevron').classList.toggle('open', !v); });
-        indiv.appendChild(title); indiv.appendChild(body); w.appendChild(indiv);
+        await Promise.all([...checks, ...reads]);
+
+        // 3. Price every leg.
+        games.forEach(G => {
+            G.legs.forEach(l => {
+                if (l.kind === 'line') l.price = lineRows[l.sport] ? priceLineLeg(l, lineRows[l.sport], G.game) : { status: 'nomarket', note: 'Odds unavailable', books: {}, nearest: [] };
+                else {
+                    const a = adapterFor(l.sport);
+                    l.price = propRows[l.sport] ? pricePropLeg(l.sport, l, propRows[l.sport], G.game, !!l.propDef && a.isBinaryProp(l.propDef))
+                        : { status: 'nomarket', note: 'Odds unavailable', books: {}, nearest: [], target: null };
+                }
+            });
+            G.summary = summarizePricings(G.legs.map(l => l.price));
+        });
+        const summary = summarizePricings(legs.map(l => l.price));
+        slip.build = { stale: false, games, summary, errors, books, skipped: slip.legs.length - legs.length };
+    } catch (e) {
+        console.error('Build error:', e);
+        slip.build = { stale: false, games: [], summary: null, errors: ['Something went wrong. Please try again.'], books };
+    } finally {
+        slip.building = false;
+        renderSlip(); renderBuild();
     }
-    container.appendChild(w);
+}
+
+// ============================================================
+// BUILD RESULTS
+// ============================================================
+function renderBuild() {
+    const c = document.getElementById('stc-build'); if (!c) return;
+    c.innerHTML = '';
+    const b = slip.build; if (!b) return;
+    if (b.stale) {
+        const s = el('div', 'stc-stale', 'The slip or the books changed since this Build.');
+        const re = el('button', 'stc-btn stc-btn-primary stc-btn-sm', 'Build again');
+        re.disabled = slip.building || !slip.legs.length;
+        re.addEventListener('click', onBuild); s.appendChild(re);
+        c.appendChild(s);
+    }
+    b.errors.forEach(e => c.appendChild(el('div', 'stc-error', escHtml(e))));
+    if (!b.summary) return;
+    c.appendChild(renderSlipSummaryCard(b));
+    const mixed = new Set(b.games.map(G => G.game.sport)).size > 1;
+    b.games.forEach(G => c.appendChild(renderGameResult(G, mixed, !b.stale)));
+}
+
+function hitRateTeams(b) {
+    const out = [];
+    b.games.forEach(G => ['away', 'home'].forEach(side => { const T = G.teams[side]; if (T && T.results && !T.results.error && T.legs.length) out.push({ G, side, T }); }));
+    return out;
+}
+
+function renderSlipSummaryCard(b) {
+    const s = b.summary;
+    const box = el('div', 'stc-slip');
+    const nLegs = b.games.reduce((n, G) => n + G.legs.length, 0);
+    const sports = [...new Set(b.games.map(G => adapterFor(G.game.sport).label))];
+    box.appendChild(el('div', 'stc-slip-title', `Parlay &mdash; ${nLegs} leg${nLegs !== 1 ? 's' : ''} · ${b.games.length} game${b.games.length !== 1 ? 's' : ''}${sports.length > 1 ? ' · ' + escHtml(sports.join(' + ')) : ''}`));
+    if (b.skipped) box.appendChild(el('div', 'stc-odds-partial', `${b.skipped} leg${b.skipped > 1 ? 's were' : ' was'} left out because ${b.skipped > 1 ? 'their games have' : 'its game has'} started.`));
+
+    const stats = el('div', 'stc-result-stats');
+    const bb = s.bestBook;
+    stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Best book</div><div class="stc-result-stat-value">${bb ? fmtAmerican(bb.price) : '—'}</div><div class="stc-result-stat-detail">${bb ? escHtml(bb.book) : (s.pricedCount ? 'No single book posts every leg' : 'No leg is priced')}${bb && bb.link ? ` · <a class="stc-book-go" href="${escHtml(bb.link)}" target="_blank" rel="noopener">Open →</a>` : ''}</div>`));
+    if (s.mixed != null) stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Each leg at its best book</div><div class="stc-result-stat-value">${fmtAmerican(s.mixed)}</div><div class="stc-result-stat-detail">Reference only: a parlay is placed at one book</div></div>`));
+    // Historical estimate: product of every team's SGP hit rate (prop legs only).
+    const teams = hitRateTeams(b);
+    if (teams.length) {
+        const prod = k => teams.reduce((p, t) => p * (Number(t.T.results.combined[k]) || 0) / 100, 1) * 100;
+        const fmtPct = v => v >= 10 ? v.toFixed(1) + '%' : v >= 1 ? v.toFixed(2) + '%' : v >= 0.01 ? v.toFixed(3) + '%' : v > 0 ? `1 in ${Math.round(100 / v).toLocaleString()}` : '0%';
+        const lines = b.games.reduce((n, G) => n + G.legs.filter(l => l.kind === 'line').length, 0);
+        stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Product of ${teams.length} team hit rate${teams.length > 1 ? 's' : ''} · recent ${fmtPct(prod('last30Rate'))}${lines ? ` · ${lines} game line${lines > 1 ? 's' : ''} not included` : ''}</div>`));
+    }
+    box.appendChild(stats);
+    if (s.pricedCount && s.pricedCount < s.legCount) box.appendChild(el('div', 'stc-odds-partial', `Partial price: ${s.pricedCount} of ${s.legCount} legs priced. Unpriced legs are left out of every price.`));
+    if (s.books.length) {
+        const det = el('div', 'stc-dates-toggle', `<span class="stc-chevron open">&#9654;</span> Every book for the whole parlay`);
+        const tb = renderBookTable(s.books, s.pricedCount);
+        det.addEventListener('click', () => { const o = tb.style.display === 'none'; tb.style.display = o ? '' : 'none'; det.querySelector('.stc-chevron').classList.toggle('open', o); });
+        box.appendChild(det); box.appendChild(tb);
+    }
+    box.appendChild(el('div', 'stc-odds-disclaimer', `${escHtml(MULTIPLIED_NOTE)}. Searched: ${escHtml(b.books.length === BOOK_ORDER.length ? 'all books' : b.books.join(', '))}. Hit rates are never merged across teams.`));
+    return box;
+}
+
+function renderBookTable(books, pricedCount) {
+    const t = el('div', 'stc-book-table');
+    t.appendChild(el('div', 'stc-book-row stc-book-head', '<div>Book</div><div>Legs</div><div>Legs multiplied</div><div></div>'));
+    const best = books.find(b => b.full);
+    books.forEach(b => {
+        const link = b.full && b.link ? `<a class="stc-book-go" href="${escHtml(b.link)}" target="_blank" rel="noopener">Open →</a>` : '';
+        t.appendChild(el('div', `stc-book-row${b === best ? ' best' : ''}${b.full ? '' : ' short'}`,
+            `<div>${escHtml(b.book)}${b === best ? ' <span class="stc-book-badge">Best</span>' : ''}</div><div>${b.covered}/${pricedCount}</div><div>${b.full ? fmtAmerican(b.price) : '—'}</div><div>${link}</div>`));
+    });
+    if (!best) t.appendChild(el('div', 'stc-odds-empty', 'No single book posts every priced leg.'));
+    return t;
+}
+
+function renderGameResult(G, mixed, editable) {
+    const g = G.game;
+    const box = el('div', 'stc-result-game');
+    const isSgp = G.legs.length > 1;
+    box.appendChild(el('div', 'stc-game-head', `<div class="stc-game-title">${escHtml(gameTitle(g, mixed))}</div><div class="stc-game-when">${escHtml(gameWhen(g))}</div><span class="stc-badge${isSgp ? '' : ' stc-badge-muted'}">${isSgp ? `SGP · ${G.legs.length} legs` : 'Single'}</span>`));
+
+    // Hit rates per team
+    const sides = ['away', 'home'].filter(s => G.teams[s]);
+    const recentLabel = adapterFor(g.sport).recentLabel || 'Last 30 Days';
+    sides.forEach(side => {
+        const T = G.teams[side], r = T.results;
+        const wrap = el('div', 'stc-hit');
+        if (!r || r.error) { wrap.appendChild(el('div', 'stc-odds-empty', `${escHtml(g[side].name)}: ${escHtml(r?.error || 'No hit rate.')}`)); box.appendChild(wrap); return; }
+        wrap.appendChild(el('div', 'stc-hit-row', `<div class="stc-hit-team">${escHtml(g[side].name)} <span>${T.legs.length === 1 ? '1 leg' : `${T.legs.length} legs together`}</span></div>
+            <div class="stc-hit-stat"><div class="stc-rate">${r.combined.rate}%</div><div class="stc-detail">Season · ${r.combined.hits}/${r.combined.eligible}</div></div>
+            <div class="stc-hit-stat"><div class="stc-rate">${r.combined.last30Rate}%</div><div class="stc-detail">${escHtml(recentLabel)} · ${r.combined.last30Hits}/${r.combined.last30Eligible}</div></div>`));
+        const det = el('div', 'stc-dates-toggle', `<span class="stc-chevron">&#9654;</span> Details`);
+        const body = el('div', 'stc-hit-details'); body.style.display = 'none';
+        if (r.individual?.length) {
+            r.individual.forEach(i => body.appendChild(el('div', 'stc-individual-row', `<div class="stc-individual-label"><strong>${escHtml(i.playerName)}</strong> &mdash; ${escHtml(i.description)}</div>
+                <div class="stc-individual-values"><div class="stc-individual-season"><div class="stc-rate">${i.seasonRate}%</div><div class="stc-detail">${i.seasonHits} / ${i.seasonEligible}</div></div>
+                <div class="stc-individual-last30"><div class="stc-rate">${i.last30Rate}%</div><div class="stc-detail">${i.last30Hits} / ${i.last30Eligible}</div></div></div>`)));
+        }
+        if (r.combined.dates?.length) body.appendChild(el('div', 'stc-dates-list open', r.combined.dates.map(d => `<span>${escHtml(d)}</span>`).join('')));
+        body.appendChild(el('div', 'stc-odds-note', `Team games: ${r.teamGames.season} this season, ${r.teamGames.last30} in ${escHtml(recentLabel.toLowerCase())}.`));
+        det.addEventListener('click', () => { const o = body.style.display === 'none'; body.style.display = o ? '' : 'none'; det.querySelector('.stc-chevron').classList.toggle('open', o); });
+        wrap.appendChild(det); wrap.appendChild(body);
+        box.appendChild(wrap);
+    });
+    if (sides.length === 2) box.appendChild(el('div', 'stc-odds-note', "Each team's legs are backtested on their own: the two teams' logs only overlap when they play each other."));
+    if (G.legs.some(l => l.kind === 'line')) box.appendChild(el('div', 'stc-odds-note', 'Game lines have no hit rate here.'));
+
+    // Legs with prices
+    const legsEl = el('div', 'stc-odds-legs');
+    G.legs.forEach(l => {
+        const p = l.price || { status: 'nomarket', books: {}, nearest: [] };
+        const row = el('div', `stc-odds-leg stc-odds-${p.status}`);
+        let right;
+        if (p.status === 'priced') {
+            const lbl = l.kind === 'line' ? '' : targetLabel(p.target);
+            right = `${lbl ? `<div class="stc-odds-line">${escHtml(lbl)}</div>` : ''}<div class="stc-odds-best">${fmtAmerican(p.best.odds)} <span>${escHtml(p.best.book)}</span></div>${p.best.ev != null ? `<div class="stc-ev${p.best.ev > 0 ? ' pos' : ''}">EV ${fmtEv(p.best.ev)}${p.bestEv != null && p.bestEv > p.best.ev + 0.05 ? ` · best ${fmtEv(p.bestEv)}` : ''}</div>` : ''}`;
+        } else if (p.status === 'noline') {
+            right = `<div class="stc-odds-line">${escHtml(targetLabel(p.target))}</div><div class="stc-odds-status">${escHtml(p.note)}</div>`;
+        } else {
+            right = `<div class="stc-odds-status">${escHtml(p.status === 'condition' ? p.note : p.status === 'dnp' ? 'Not priced' : (p.note || 'No market'))}</div>`;
+        }
+        const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(g[l.teamSide].code || g[l.teamSide].name)}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
+        const note = (p.status === 'priced' && p.note) || p.status === 'dnp' ? `<div class="stc-odds-note">${escHtml(p.note)}</div>` : '';
+        row.innerHTML = `<div class="stc-odds-leg-label">${team}${legText(l)}${note}</div><div class="stc-odds-leg-right">${right}</div>`;
+        if (p.status === 'noline' && p.nearest?.length) {
+            const sw = el('div', 'stc-odds-swap'); sw.appendChild(el('span', '', 'Posted nearby:'));
+            p.nearest.forEach(n => {
+                const b = el('button', 'stc-odds-swap-btn', escHtml(n.label));
+                if (editable && !gameStarted(g)) {
+                    b.title = `Change this leg to ${l.direction === 'lt' ? '<' : '≥'} ${n.value} and build again`;
+                    b.addEventListener('click', () => { const leg = slip.legs.find(x => x.id === l.id); if (leg) { leg.value = n.value; renderSlip(); onBuild(); } });
+                } else b.disabled = true;
+                sw.appendChild(b);
+            });
+            row.querySelector('.stc-odds-leg-label').appendChild(sw);
+        }
+        legsEl.appendChild(row);
+    });
+    box.appendChild(legsEl);
+
+    // This game's price
+    const s = G.summary;
+    if (s && s.pricedCount > 1) {
+        const bb = s.bestBook;
+        const line = el('div', 'stc-game-price', `${isSgp ? 'SGP' : 'Legs'} at the best book: <strong>${bb ? fmtAmerican(bb.price) : '—'}</strong> ${bb ? escHtml(bb.book) : '(no single book posts every leg)'}${s.pricedCount < s.legCount ? ` · ${s.pricedCount} of ${s.legCount} legs priced` : ''}`);
+        const det = el('button', 'stc-back', 'All books');
+        const tb = renderBookTable(s.books, s.pricedCount); tb.style.display = 'none';
+        det.addEventListener('click', () => { tb.style.display = tb.style.display === 'none' ? '' : 'none'; });
+        line.appendChild(det);
+        box.appendChild(line); box.appendChild(tb);
+    }
+    return box;
 }
 
 // ============================================================
 // DEBUG
 // ============================================================
 window.stcDebug = {
-    getState: () => state,
-    getRoster: () => state.roster,
-    getConditions: () => state.conditions,
-    getResults: () => state.results,
-    getActiveSport: () => state.activeSport,
+    getSlip: () => slip,
+    getSportContexts: () => sportCtx,
+    getGames: sport => gamesFor(sport),
     getSportVisibility: () => SPORT_VISIBILITY,
 };
