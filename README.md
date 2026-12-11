@@ -17,24 +17,26 @@ Users select a sport tab, pick a team playing today, then build up to 10 conditi
 
 The tool queries game logs from Supabase and reports how often ALL conditions were met together, both for the full season and last 30 days.
 
-## Prices and multi-team slips
+## Parlay builder (Dec 2026 rebuild)
 
-After **Check**, a **Prices** panel shows each leg's matched line and best price with its book, then
-every book's legs-multiplied price (books covering every priced leg are ranked; the best is highlighted).
-Prices come from the `<Sport>PlayerPropOdds` base tables (`BaseballBatterPropOdds` for MLB), one filtered
-read per check (`services/oddsService.js`, 3-minute cache). The multiplied price is **not** a book's SGP
-price: books reprice same-game parlays for correlation, so it is always labelled
-"Legs multiplied: the book's SGP price will differ".
+The tool is now a parlay builder across any games and sports, with same-game backtesting built in.
 
-- `≥ N` prices as Over N − 0.5, `< N` as Under N − 0.5, Yes/No props as Yes/No.
-- Starts / Off Bench are priced on the prop alone (noted); Does Not Play is unpriced and marks the price partial.
-- Props with no market have `oddsProp: null` in their sport's `config.js` (NHL PP Goals and Hits, NFL Targets).
-- A line that isn't posted offers the nearest posted half-point lines as one-click swaps.
-
-**+ Add Another Team** builds a slip of up to 10 teams and 20 legs. Switching the sport tab keeps the slip and opens a new team for that sport, so a slip can mix sports; **Edit** on another sport's team loads that sport's board. Each team is checked as its
-own SGP; the slip summary shows each team's hit rate and best book, the slip's multiplied price at the best
-book covering every leg, and a "historical estimate" that is the product of the teams' hit rates (never a
-measured rate). Teams whose game has started are greyed out and left out of the slip numbers.
+- **Add Leg** walks sport -> game -> bet. A sport with no games left is blanked out; started games drop out.
+  Bets are player props (the checker's conditions: player, scope, prop, ≥/<, value) or posted game lines
+  (moneyline / spread / total, listed with best price and EV % at the ticked books).
+- Legs from the same game are grouped into an **SGP** automatically. Limits: 20 legs, 20 games, 10 prop legs per team.
+- **Books** dropdown limits which books are searched (all by default, saved in localStorage); the odds reads are
+  filtered server-side to those books.
+- **Build** backtests every SGP (one hit rate per team: two teams' logs only overlap on head-to-head dates, so they're
+  never merged), prices every leg (one prop read and one game-line read per sport, `services/oddsService.js`,
+  3-minute cache), and shows each SGP's and the whole parlay's legs-multiplied price per book, EV % per leg, and a
+  "historical estimate" (product of the team hit rates; game lines have no hit rate).
+- Every multiplied price is labelled "Legs multiplied: the book's parlay and SGP prices will differ".
+- Prop mapping: `≥ N` = Over N − 0.5, `< N` = Under N − 0.5, Yes/No props = Yes/No. `oddsProp: null` in a sport
+  config marks a prop with no market (NHL PP Goals and Hits, NFL Targets). Missing lines offer the nearest posted
+  half-point lines as a one-click swap.
+- Several sports stay loaded at once: each sport's fields are snapshotted after loading and swapped back in before any
+  adapter call, and adapter calls run one at a time (`inSport` in `main.js`).
 
 ## Sport Visibility
 
