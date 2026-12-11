@@ -67,22 +67,22 @@ const num = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
 export function footballNumericProps(sportId) {
   const c = FOOTBALL_SPORTS[sportId].logCols;
   const props = [
-    { id: 'pass_yds',  label: 'Passing Yards',        column: c.passYds },
-    { id: 'pass_tds',  label: 'Passing TDs',          column: c.passTds },
-    { id: 'comp',      label: 'Completions',          column: c.completions },
-    { id: 'pass_att',  label: 'Pass Attempts',        column: c.attempts },
-    { id: 'ints',      label: 'Interceptions',        column: c.ints },
-    { id: 'rush_yds',  label: 'Rushing Yards',        column: c.rushYds },
-    { id: 'carries',   label: 'Rushing Attempts',     column: c.carries },
-    { id: 'rush_tds',  label: 'Rushing TDs',          column: c.rushTds },
-    { id: 'rec',       label: 'Receptions',           column: c.receptions },
-    { id: 'rec_yds',   label: 'Receiving Yards',      column: c.recYds },
-    { id: 'rec_tds',   label: 'Receiving TDs',        column: c.recTds },
-    { id: 'any_td',    label: 'Rush + Rec TDs',       compute: (l) => num(l[c.rushTds]) + num(l[c.recTds]) },
-    { id: 'pr_yds',    label: 'Pass + Rush Yards',    compute: (l) => num(l[c.passYds]) + num(l[c.rushYds]) },
-    { id: 'rr_yds',    label: 'Rush + Rec Yards',     compute: (l) => num(l[c.rushYds]) + num(l[c.recYds]) },
+    { id: 'pass_yds',  label: 'Passing Yards',        column: c.passYds, oddsProp: 'Pass Yards' },
+    { id: 'pass_tds',  label: 'Passing TDs',          column: c.passTds, oddsProp: 'Pass Touchdowns' },
+    { id: 'comp',      label: 'Completions',          column: c.completions, oddsProp: 'Pass Completions' },
+    { id: 'pass_att',  label: 'Pass Attempts',        column: c.attempts, oddsProp: 'Pass Attempts' },
+    { id: 'ints',      label: 'Interceptions',        column: c.ints, oddsProp: 'Pass Intercepts' },
+    { id: 'rush_yds',  label: 'Rushing Yards',        column: c.rushYds, oddsProp: 'Rush Yards' },
+    { id: 'carries',   label: 'Rushing Attempts',     column: c.carries, oddsProp: 'Rush Attempts' },
+    { id: 'rush_tds',  label: 'Rushing TDs',          column: c.rushTds, oddsProp: 'Rush Touchdowns' },
+    { id: 'rec',       label: 'Receptions',           column: c.receptions, oddsProp: 'Receptions' },
+    { id: 'rec_yds',   label: 'Receiving Yards',      column: c.recYds, oddsProp: 'Reception Yards' },
+    { id: 'rec_tds',   label: 'Receiving TDs',        column: c.recTds, oddsProp: 'Reception Touchdowns' },
+    { id: 'any_td',    label: 'Rush + Rec TDs',       compute: (l) => num(l[c.rushTds]) + num(l[c.recTds]), oddsProp: 'Touchdowns' },
+    { id: 'pr_yds',    label: 'Pass + Rush Yards',    compute: (l) => num(l[c.passYds]) + num(l[c.rushYds]), oddsProp: 'Pass + Rush Yards' },
+    { id: 'rr_yds',    label: 'Rush + Rec Yards',     compute: (l) => num(l[c.rushYds]) + num(l[c.recYds]), oddsProp: 'Rush + Reception Yards' },
   ];
-  if (c.targets) props.splice(9, 0, { id: 'targets', label: 'Targets', column: c.targets });
+  if (c.targets) props.splice(9, 0, { id: 'targets', label: 'Targets', column: c.targets, oddsProp: null });
   return props;
 }
 
