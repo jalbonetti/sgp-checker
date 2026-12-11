@@ -1,6 +1,6 @@
 # Same Team Checker
 
-Interactive tool for checking historical co-occurrence of player props on the same team. Supports **NBA**, **WNBA**, **NHL** and **MLB**. Built for embedding in Webflow via GitHub + jsDelivr CDN.
+Interactive tool for checking historical co-occurrence of player props on the same team. Supports **MLB**, **NBA**, **NCAAF**, **NFL**, **NHL** and **WNBA**. Built for embedding in Webflow via GitHub + jsDelivr CDN.
 
 ## What It Does
 
@@ -16,6 +16,27 @@ Users select a sport tab, pick a team playing today, then build up to 10 conditi
 - "Evan Bouchard — Shots on Goal ≥ 4"
 
 The tool queries game logs from Supabase and reports how often ALL conditions were met together, both for the full season and last 30 days.
+
+## Parlay builder (Dec 2026 rebuild)
+
+The tool is now a parlay builder across any games and sports, with same-game backtesting built in.
+
+- **Add Leg** walks sport -> game -> bet. A sport with no games left is blanked out; started games drop out.
+  Bets are player props (the checker's conditions: player, scope, prop, ≥/<, value) or posted game lines
+  (moneyline / spread / total, listed with best price and EV % at the ticked books).
+- Legs from the same game are grouped into an **SGP** automatically. Limits: 20 legs, 20 games, 10 prop legs per team.
+- **Books** dropdown limits which books are searched (all by default, saved in localStorage); the odds reads are
+  filtered server-side to those books.
+- **Build** backtests every SGP (one hit rate per team: two teams' logs only overlap on head-to-head dates, so they're
+  never merged), prices every leg (one prop read and one game-line read per sport, `services/oddsService.js`,
+  3-minute cache), and shows each SGP's and the whole parlay's legs-multiplied price per book, EV % per leg, and a
+  "historical estimate" (product of the team hit rates; game lines have no hit rate).
+- Every multiplied price is labelled "Legs multiplied: the book's parlay and SGP prices will differ".
+- Prop mapping: `≥ N` = Over N − 0.5, `< N` = Under N − 0.5, Yes/No props = Yes/No. `oddsProp: null` in a sport
+  config marks a prop with no market (NHL PP Goals and Hits, NFL Targets). Missing lines offer the nearest posted
+  half-point lines as a one-click swap.
+- Several sports stay loaded at once: each sport's fields are snapshotted after loading and swapped back in before any
+  adapter call, and adapter calls run one at a time (`inSport` in `main.js`).
 
 ## Sport Visibility
 
@@ -158,7 +179,12 @@ count — she is only measured over games where *every* leg was possible.
 ### 2. Script Include
 
 ```html
-<script type="module" src="https://cdn.jsdelivr.net/gh/YOUR_USERNAME/sgp-checker@main/main.js"></script>
+<script defer src="https://cdn.jsdelivr.net/gh/jalbonetti/sgp-checker@main/dist/sgp.min.js"></script>
+```
+
+Rebuild the bundle with `build.cmd` (Windows) or `build.sh` before every push; the page loads `dist/sgp.min.js`, not the source modules.
+
+```
 ```
 
 ### 3. That's It
