@@ -26,23 +26,23 @@ export const NBA_SCOPE_OPTIONS = [
 ];
 
 export const NBA_NUMERIC_PROPS = [
-    { id: 'pts',  label: 'Points',            column: 'PTS' },
-    { id: 'reb',  label: 'Rebounds',          column: 'REB' },
-    { id: 'ast',  label: 'Assists',           column: 'AST' },
-    { id: 'fg3m', label: '3-Pointers',        column: 'FG3M' },
-    { id: 'stl',  label: 'Steals',            column: 'STL' },
-    { id: 'blk',  label: 'Blocks',            column: 'BLK' },
-    { id: 'tov',  label: 'Turnovers',         column: 'TOV' },
-    { id: 'pa',   label: 'Pts + Asts',        column: 'P+A' },
-    { id: 'pr',   label: 'Pts + Rebs',        column: 'P+R' },
-    { id: 'pra',  label: 'Pts + Rebs + Asts', column: 'P+R+A' },
-    { id: 'ra',   label: 'Rebs + Asts',       column: 'R+A' },
-    { id: 'bs',   label: 'Blks + Stls',       column: 'B+S' },
+    { id: 'pts',  label: 'Points',            column: 'PTS', oddsProp: 'Points' },
+    { id: 'reb',  label: 'Rebounds',          column: 'REB', oddsProp: 'Rebounds' },
+    { id: 'ast',  label: 'Assists',           column: 'AST', oddsProp: 'Assists' },
+    { id: 'fg3m', label: '3-Pointers',        column: 'FG3M', oddsProp: '3-Pointers' },
+    { id: 'stl',  label: 'Steals',            column: 'STL', oddsProp: 'Steals' },
+    { id: 'blk',  label: 'Blocks',            column: 'BLK', oddsProp: 'Blocks' },
+    { id: 'tov',  label: 'Turnovers',         column: 'TOV', oddsProp: 'Turnovers' },
+    { id: 'pa',   label: 'Pts + Asts',        column: 'P+A', oddsProp: 'Pts + Asts' },
+    { id: 'pr',   label: 'Pts + Rebs',        column: 'P+R', oddsProp: 'Pts + Rebs' },
+    { id: 'pra',  label: 'Pts + Rebs + Asts', column: 'P+R+A', oddsProp: 'Pts + Rebs + Asts' },
+    { id: 'ra',   label: 'Rebs + Asts',       column: 'R+A', oddsProp: 'Rebs + Asts' },
+    { id: 'bs',   label: 'Blks + Stls',       column: 'B+S', oddsProp: 'Blocks + Steals' },
 ];
 
 export const NBA_BINARY_PROPS = [
-    { id: 'dd', label: 'Double-Double', column: 'DD' },
-    { id: 'td', label: 'Triple-Double', column: 'TD' },
+    { id: 'dd', label: 'Double-Double', column: 'DD', oddsProp: 'Double Double' },
+    { id: 'td', label: 'Triple-Double', column: 'TD', oddsProp: 'Triple Double' },
 ];
 
 export const NBA_NONE_PROP = { id: 'none', label: 'None', column: null, type: 'none' };
