@@ -15,14 +15,14 @@ export const HOCKEY_TEAM_FULL_NAMES = {
 };
 
 export const HOCKEY_NUMERIC_PROPS = [
-    { id: 'points', label: 'Points', column: 'Points' },
-    { id: 'goals', label: 'Goals', column: 'Goals' },
-    { id: 'assists', label: 'Assists', column: 'Assists' },
-    { id: 'ppp', label: 'Power Play Points', column: 'Power Play Points' },
-    { id: 'ppg', label: 'Power Play Goals', column: 'Power Play Goals' },
-    { id: 'bs', label: 'Blocked Shots', column: 'Blocked Shots' },
-    { id: 'sog', label: 'Shots on Goal', column: 'Shots on Goal' },
-    { id: 'hits', label: 'Hits', column: 'Hits' },
+    { id: 'points', label: 'Points', column: 'Points', oddsProp: 'Points' },
+    { id: 'goals', label: 'Goals', column: 'Goals', oddsProp: 'Goals' },
+    { id: 'assists', label: 'Assists', column: 'Assists', oddsProp: 'Assists' },
+    { id: 'ppp', label: 'Power Play Points', column: 'Power Play Points', oddsProp: 'Power Play Points' },
+    { id: 'ppg', label: 'Power Play Goals', column: 'Power Play Goals', oddsProp: null },
+    { id: 'bs', label: 'Blocked Shots', column: 'Blocked Shots', oddsProp: 'Blocked Shots' },
+    { id: 'sog', label: 'Shots on Goal', column: 'Shots on Goal', oddsProp: 'Shots on Goal' },
+    { id: 'hits', label: 'Hits', column: 'Hits', oddsProp: null },
 ];
 
 export const HOCKEY_NONE_PROP = { id: 'none', label: 'None', column: null, type: 'none' };
