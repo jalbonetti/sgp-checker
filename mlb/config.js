@@ -47,18 +47,18 @@ const num = (v) => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
 // Batter props. `column` reads a single game-log column; `compute` derives a value
 // from several columns (Total Bases, Hits+Runs+RBIs). All numeric, evaluated >= / <.
 export const MLB_NUMERIC_PROPS = [
-  { id: 'hits',    label: 'Hits',              column: 'H' },
-  { id: 'tb',      label: 'Total Bases',       compute: (l) => num(l['1B']) + 2 * num(l['2B']) + 3 * num(l['3B']) + 4 * num(l['HR']) },
-  { id: 'hr',      label: 'Home Runs',         column: 'HR' },
-  { id: 'rbi',     label: 'RBIs',              column: 'RBI' },
-  { id: 'runs',    label: 'Runs',              column: 'R' },
-  { id: 'sb',      label: 'Stolen Bases',      column: 'SB' },
-  { id: 'bb',      label: 'Walks',             column: 'BB' },
-  { id: 'so',      label: 'Strikeouts',        column: 'SO' },
-  { id: 'singles', label: 'Singles',           column: '1B' },
-  { id: 'doubles', label: 'Doubles',           column: '2B' },
-  { id: 'triples', label: 'Triples',           column: '3B' },
-  { id: 'hrr',     label: 'Hits + Runs + RBIs', compute: (l) => num(l['H']) + num(l['R']) + num(l['RBI']) },
+  { id: 'hits',    label: 'Hits',              column: 'H', oddsProp: 'Hits' },
+  { id: 'tb',      label: 'Total Bases',       compute: (l) => num(l['1B']) + 2 * num(l['2B']) + 3 * num(l['3B']) + 4 * num(l['HR']), oddsProp: 'Total Bases' },
+  { id: 'hr',      label: 'Home Runs',         column: 'HR', oddsProp: 'Home Runs' },
+  { id: 'rbi',     label: 'RBIs',              column: 'RBI', oddsProp: 'RBIs' },
+  { id: 'runs',    label: 'Runs',              column: 'R', oddsProp: 'Runs Scored' },
+  { id: 'sb',      label: 'Stolen Bases',      column: 'SB', oddsProp: 'Stolen Bases' },
+  { id: 'bb',      label: 'Walks',             column: 'BB', oddsProp: 'Walks' },
+  { id: 'so',      label: 'Strikeouts',        column: 'SO', oddsProp: 'Strikeouts' },
+  { id: 'singles', label: 'Singles',           column: '1B', oddsProp: 'Singles' },
+  { id: 'doubles', label: 'Doubles',           column: '2B', oddsProp: 'Doubles' },
+  { id: 'triples', label: 'Triples',           column: '3B', oddsProp: 'Triples' },
+  { id: 'hrr',     label: 'Hits + Runs + RBIs', compute: (l) => num(l['H']) + num(l['R']) + num(l['RBI']), oddsProp: 'Hits + Runs + RBIs' },
 ];
 
 // No binary props for MLB batters (all thresholds are numeric >=).
