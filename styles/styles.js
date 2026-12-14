@@ -172,7 +172,6 @@ export function injectStyles() {
         .stc-odds-empty { font-size: 12px; color: var(--stc-text-muted); padding: 8px 0; }
         .stc-odds-mixed { font-size: 12px; color: var(--stc-text-secondary); margin-top: 10px; }
         .stc-odds-mixed span { color: var(--stc-text-muted); }
-        .stc-odds-disclaimer { font-size: 11px; color: var(--stc-text-muted); margin-top: 10px; font-style: italic; }
 
         .stc-book-table { margin-top: 12px; border: 1px solid var(--stc-border); border-radius: var(--stc-radius); overflow: hidden; }
         .stc-book-row { display: grid; grid-template-columns: 1.4fr .6fr 1fr .7fr; gap: 8px; align-items: center; padding: 7px 12px; font-size: 13px; border-top: 1px solid var(--stc-border); }
