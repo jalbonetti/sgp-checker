@@ -711,7 +711,6 @@ const MAX_LEGS = 20;
 const MAX_GAMES = 20;
 const MAX_LEGS_PER_TEAM = CONFIG.MAX_CONDITIONS;   // the engines' per-team condition limit (10)
 const BOOKS_KEY = 'sgpBuilder.books.v1';
-const MULTIPLIED_NOTE = "Legs multiplied: the book's parlay and SGP prices will differ";
 
 const slip = {
     legs: [],          // see makePropLeg / makeLineLeg
@@ -1381,14 +1380,14 @@ function renderSlipSummaryCard(b) {
     const stats = el('div', 'stc-result-stats');
     const bb = s.bestBook;
     stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Best book</div><div class="stc-result-stat-value">${bb ? fmtAmerican(bb.price) : '—'}</div><div class="stc-result-stat-detail">${bb ? escHtml(bb.book) : (s.pricedCount ? 'No single book posts every leg' : 'No leg is priced')}${bb && bb.link ? ` · <a class="stc-book-go" href="${escHtml(bb.link)}" target="_blank" rel="noopener">Open →</a>` : ''}</div>`));
-    if (s.mixed != null) stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Each leg at its best book</div><div class="stc-result-stat-value">${fmtAmerican(s.mixed)}</div><div class="stc-result-stat-detail">Reference only: a parlay is placed at one book</div></div>`));
+    if (s.mixed != null) stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Each leg at its best book</div><div class="stc-result-stat-value">${fmtAmerican(s.mixed)}</div></div>`));
     // Historical estimate: product of every team's SGP hit rate (prop legs only).
     const teams = hitRateTeams(b);
     if (teams.length) {
         const prod = k => teams.reduce((p, t) => p * (Number(t.T.results.combined[k]) || 0) / 100, 1) * 100;
         const fmtPct = v => v >= 10 ? v.toFixed(1) + '%' : v >= 1 ? v.toFixed(2) + '%' : v >= 0.01 ? v.toFixed(3) + '%' : v > 0 ? `1 in ${Math.round(100 / v).toLocaleString()}` : '0%';
         const lines = b.games.reduce((n, G) => n + G.legs.filter(l => l.kind === 'line').length, 0);
-        stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Product of ${teams.length} team hit rate${teams.length > 1 ? 's' : ''} · recent ${fmtPct(prod('last30Rate'))}${lines ? ` · ${lines} game line${lines > 1 ? 's' : ''} not included` : ''}</div>`));
+        stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Recent ${fmtPct(prod('last30Rate'))}${lines ? ` · ${lines} game line${lines > 1 ? 's' : ''} not included` : ''}</div>`));
     }
     box.appendChild(stats);
     if (s.pricedCount && s.pricedCount < s.legCount) box.appendChild(el('div', 'stc-odds-partial', `Partial price: ${s.pricedCount} of ${s.legCount} legs priced. Unpriced legs are left out of every price.`));
@@ -1398,7 +1397,6 @@ function renderSlipSummaryCard(b) {
         det.addEventListener('click', () => { const o = tb.style.display === 'none'; tb.style.display = o ? '' : 'none'; det.querySelector('.stc-chevron').classList.toggle('open', o); });
         box.appendChild(det); box.appendChild(tb);
     }
-    box.appendChild(el('div', 'stc-odds-disclaimer', `${escHtml(MULTIPLIED_NOTE)}. Searched: ${escHtml(b.books.length === BOOK_ORDER.length ? 'all books' : b.books.join(', '))}. Hit rates are never merged across teams.`));
     return box;
 }
 
