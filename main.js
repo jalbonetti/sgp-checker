@@ -894,7 +894,7 @@ else bootSGP();
 function renderApp(root) {
     root.innerHTML = '';
     root.appendChild(el('div', 'stc-header', `<h1 class="stc-title">Parlay <span class="stc-title-accent">Builder</span></h1>
-        <p class="stc-subtitle">Build a parlay from any games, backtest every same-game group against real game logs, and compare the price at every book</p>`));
+        <p class="stc-subtitle">Build a parlay from any game, backtest every same-game group against real game logs, and compare the price at every book</p>`));
     root.appendChild(Object.assign(el('div', 'stc-toolbar'), { id: 'stc-toolbar' }));
     root.appendChild(Object.assign(el('div'), { id: 'stc-slip' }));
     root.appendChild(Object.assign(el('div'), { id: 'stc-picker' }));
