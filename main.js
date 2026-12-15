@@ -1402,11 +1402,14 @@ function renderSlipSummaryCard(b) {
     if (s.mixed != null) stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Each leg at its best book</div><div class="stc-result-stat-value">${fmtAmerican(s.mixed)}</div></div>`));
     // Historical estimate: product of every team's SGP hit rate (prop legs only).
     const teams = hitRateTeams(b);
+    const noBT = [...new Set(b.games.filter(G => adapterFor(G.game.sport).oddsOnly && G.legs.some(l => l.kind === 'prop')).map(G => adapterFor(G.game.sport).label))];
     if (teams.length) {
         const prod = k => teams.reduce((p, t) => p * (Number(t.T.results.combined[k]) || 0) / 100, 1) * 100;
         const fmtPct = v => v >= 10 ? v.toFixed(1) + '%' : v >= 1 ? v.toFixed(2) + '%' : v >= 0.01 ? v.toFixed(3) + '%' : v > 0 ? `1 in ${Math.round(100 / v).toLocaleString()}` : '0%';
         const lines = b.games.reduce((n, G) => n + G.legs.filter(l => l.kind === 'line').length, 0);
-        stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Recent ${fmtPct(prod('last30Rate'))}${lines ? ` · ${lines} game line${lines > 1 ? 's' : ''} not included` : ''}</div>`));
+        stats.appendChild(el('div', 'stc-result-stat', `<div class="stc-result-stat-label">Historical estimate · season</div><div class="stc-result-stat-value">${fmtPct(prod('rate'))}</div><div class="stc-result-stat-detail">Recent ${fmtPct(prod('last30Rate'))}${lines ? ` · ${lines} game line${lines > 1 ? 's' : ''} not included` : ''}${noBT.length ? ` · ${escHtml(noBT.join('/'))} legs not included` : ''}</div>`));
+    } else if (noBT.length) {
+        stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Historical estimate</div><div class="stc-result-stat-value">&mdash;</div><div class="stc-result-stat-detail">No game-log backtesting for ${escHtml(noBT.join(', '))} yet; prices only</div></div>`));
     }
     box.appendChild(stats);
     if (s.pricedCount && s.pricedCount < s.legCount) box.appendChild(el('div', 'stc-odds-partial', `Partial price: ${s.pricedCount} of ${s.legCount} legs priced. Unpriced legs are left out of every price.`));
