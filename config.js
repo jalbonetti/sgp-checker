@@ -17,9 +17,9 @@ export const CONFIG = {
 // SPORT VISIBILITY — flip these to show/hide sport tabs
 // When only one sport is visible, tabs are hidden entirely.
 // ============================================================
-export const SPORT_VISIBILITY = { nba: true, wnba: true, nhl: true, mlb: true, nfl: true, ncaaf: true };
-export const SPORT_ORDER = ['mlb', 'nba', 'ncaaf', 'nfl', 'nhl', 'wnba'];
-export const SPORT_LABELS = { nba: 'NBA', wnba: 'WNBA', nhl: 'NHL', mlb: 'MLB', nfl: 'NFL', ncaaf: 'NCAAF' };
+export const SPORT_VISIBILITY = { nba: true, wnba: true, nhl: true, mlb: true, nfl: true, ncaaf: true, ncaam: true, ncaaw: true, soccer: true };
+export const SPORT_ORDER = ['mlb', 'nba', 'ncaaf', 'ncaam', 'ncaaw', 'nfl', 'nhl', 'soccer', 'wnba'];
+export const SPORT_LABELS = { nba: 'NBA', wnba: 'WNBA', nhl: 'NHL', mlb: 'MLB', nfl: 'NFL', ncaaf: 'NCAAF', ncaam: 'NCAAM', ncaaw: 'NCAAW', soccer: 'Soccer' };   // ncaam / ncaaw / soccer: prices only (oddsOnly/adapter.js)
 
 // ============================================================
 // NBA CONFIG moved to nba/config.js (2026-27 card-format tables). The old

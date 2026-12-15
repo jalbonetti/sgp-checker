@@ -29,10 +29,14 @@ export const PROP_SOURCES = {
     mlb:   { table: 'BaseballBatterPropOdds', prefix: 'Batter' },
     nfl:   { table: 'FootballPlayerPropOdds', prefix: 'Player' },
     ncaaf: { table: 'CFBallPlayerPropOdds',   prefix: 'Player' },
+    // price-only sports (2026-12-15): these pivots write no "Player Team" column
+    ncaam:  { table: 'CBBallPlayerPropOdds',  prefix: 'Player', noTeam: true },
+    soccer: { table: 'SoccerPlayerPropOdds',  prefix: 'Player', noTeam: true },
 };
 export const GAME_SOURCES = {
     nba: 'BasketGameOdds', wnba: 'WBasketGameOdds', nhl: 'HockeyGameOdds',
     mlb: 'BaseballGameOdds', nfl: 'FootballGameOdds', ncaaf: 'CFBallGameOdds',
+    ncaam: 'CBBallGameOdds', ncaaw: 'CBBallWGameOdds', soccer: 'SoccerGameOdds',
 };
 
 // Same books + order + no-link rule as the slip builder.
@@ -99,12 +103,14 @@ function rowsForPlayer(rows, nameCol, playerName) {
 // Fetch
 // ---------------------------------------------------------------------------
 function q(col) { return /^[A-Za-z_][A-Za-z0-9_]*$/.test(col) ? col : `"${col}"`; }
-function propCols(prefix) {
-    return {
+function propCols(prefix, noTeam) {
+    const c = {
         name: `${prefix} Name`, matchup: `${prefix} Matchup`, team: `${prefix} Team`,
         prop: `${prefix} Prop Type`, side: `${prefix} Over/Under`, line: `${prefix} Prop Line`,
         book: `${prefix} Book`, odds: `${prefix} Prop Odds`, ev: 'EV %', link: 'Link', gameTime: 'Game Time',
     };
+    if (noTeam) delete c.team;   // a column the table lacks would fail the whole select
+    return c;
 }
 const LINE_COLS = {
     matchup: 'Game Matchup', prop: 'Game Prop Type', side: 'Game Label', line: 'Game Line',
@@ -134,7 +140,7 @@ function buildUrl(table, C, orParts, books) {
 /** Prop rows for these players at these books (one request). */
 export async function fetchPropOdds(sport, playerNames, books) {
     const src = PROP_SOURCES[sport]; if (!src) return [];
-    const C = propCols(src.prefix);
+    const C = propCols(src.prefix, src.noTeam);
     const pats = [...new Set(playerNames.map(lastNamePattern).filter(Boolean))].sort();
     if (!pats.length) return [];
     return cachedGet(buildUrl(src.table, C, pats.map(p => `${q(C.name)}.ilike."*${p}*"`), books));
@@ -239,7 +245,7 @@ function finish(p) {
 
 /** Price one prop leg from its sport's prop rows. */
 export function pricePropLeg(sport, leg, rows, game, isBinary) {
-    const C = propCols(PROP_SOURCES[sport].prefix);
+    const C = propCols(PROP_SOURCES[sport].prefix, PROP_SOURCES[sport].noTeam);
     const target = propTarget(leg, isBinary);
     const p = { target, status: target.kind, note: target.note, books: {}, best: null, nearest: [], gameMs: null, matchup: '' };
     if (target.kind !== 'priced') return p;
