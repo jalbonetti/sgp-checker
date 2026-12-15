@@ -35,6 +35,9 @@ The tool is now a parlay builder across any games and sports, with same-game bac
 - Prop mapping: `≥ N` = Over N − 0.5, `< N` = Under N − 0.5, Yes/No props = Yes/No. `oddsProp: null` in a sport
   config marks a prop with no market (NHL PP Goals and Hits, NFL Targets). Missing lines offer the nearest posted
   half-point lines as a one-click swap.
+- **Price-only sports** (`oddsOnly/adapter.js`): Soccer, NCAAM and NCAAW have no game logs, so their legs get prices
+  and EV % but no hit rate. Games come from `<Sport>GameOdds`, and a game's player list and props come from the props
+  posted in `<Sport>PlayerPropOdds` (one list per game: those tables carry no player team). NCAAW is game lines only.
 - Several sports stay loaded at once: each sport's fields are snapshotted after loading and swapped back in before any
   adapter call, and adapter calls run one at a time (`inSport` in `main.js`).
 
