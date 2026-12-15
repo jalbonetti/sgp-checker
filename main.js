@@ -970,7 +970,7 @@ function renderSlip() {
         gb.appendChild(el('div', 'stc-game-head', `<div class="stc-game-title">${escHtml(gameTitle(game, mixed))}</div><div class="stc-game-when">${escHtml(gameWhen(game))}${started ? ' <span class="stc-group-tag">Started</span>' : ''}</div>${badge}`));
         legs.forEach(l => {
             const row = el('div', 'stc-leg');
-            const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(adapterFor(l.sport).oddsOnly ? 'Prop' : (game[l.teamSide].code || game[l.teamSide].name))}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
+            const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(adapterFor(l.sport).oddsOnly && !(adapterFor(l.sport).hasLogs && l.player && l.player.side) ? 'Prop' : (game[l.teamSide].code || game[l.teamSide].name))}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
             row.appendChild(el('div', 'stc-leg-text', `${team}${legText(l)}`));
             const acts = el('div', 'stc-leg-acts');
             if (!started) {
@@ -1126,8 +1126,9 @@ function renderPropForm(body) {
         holder.innerHTML = '';
         if (!roster || !roster.length) { holder.appendChild(el('div', 'stc-no-games', a.oddsOnly ? 'No player props posted for this game yet.' : 'No roster posted for this team yet.')); return; }
         if (!pk.draft) pk.draft = { player: null, scope: 'all', propId: null, propDef: null, direction: null, value: null };
-        const others = teamLegs(g, side, pk.editId);
-        if (!pk.editId && others.length >= MAX_LEGS_PER_TEAM) { holder.appendChild(el('div', 'stc-odds-partial', `This team already has ${MAX_LEGS_PER_TEAM} legs, the most the backtest takes for one team.`)); return; }
+        // price-only sports list one game's players together, so "others" is the whole game
+        const others = a.oddsOnly ? slip.legs.filter(l => l.kind === 'prop' && l.game.id === g.id && l.id !== pk.editId) : teamLegs(g, side, pk.editId);
+        if (!pk.editId && !a.oddsOnly && others.length >= MAX_LEGS_PER_TEAM) { holder.appendChild(el('div', 'stc-odds-partial', `This team already has ${MAX_LEGS_PER_TEAM} legs, the most the backtest takes for one team.`)); return; }
         holder.appendChild(renderLegForm(pk.draft, roster, a, others, () => renderPicker()));
         const acts = el('div', 'stc-actions');
         const ok = el('button', 'stc-btn stc-btn-primary', pk.editId ? 'Save Leg' : 'Add to Slip');
@@ -1137,10 +1138,10 @@ function renderPropForm(body) {
             if (!draftValid(pk.draft, a)) return;
             if (pk.editId) {
                 const i = slip.legs.findIndex(l => l.id === pk.editId);
-                if (i >= 0) { const nl = makePropLeg(g, side, pk.draft); nl.id = pk.editId; slip.legs[i] = nl; syncPlayerScope(nl); }
+                if (i >= 0) { const nl = makePropLeg(g, legSide(a, pk.draft, side), pk.draft); nl.id = pk.editId; slip.legs[i] = nl; syncPlayerScope(nl); }
                 slip.picker = null;
             } else {
-                const nl = makePropLeg(g, side, pk.draft);
+                const nl = makePropLeg(g, legSide(a, pk.draft, side), pk.draft);
                 slip.legs.push(nl); syncPlayerScope(nl);
                 pk.draft = null;   // stay on this game for the next leg
                 if (!canAddLeg()) slip.picker = null;
@@ -1152,6 +1153,9 @@ function renderPropForm(body) {
         holder.appendChild(acts);
     }).catch(() => { if (slip.picker === pk) holder.innerHTML = '<div class="stc-error">Failed to load roster.</div>'; });
 }
+
+// Soccer: the player's own side (matched in the cloud), so each club's legs are backtested on its own matches.
+function legSide(a, d, fallback) { return (a.sideForPlayer && a.sideForPlayer(d && d.player)) || fallback; }
 
 // One player keeps one scope across his legs in a game (the engine scopes by player).
 function syncPlayerScope(leg) {
@@ -1318,9 +1322,10 @@ async function onBuild() {
         const checks = [];
         games.forEach(G => ['away', 'home'].forEach(side => {
             const tl = G.legs.filter(l => l.kind === 'prop' && l.teamSide === side);
-            if (!tl.length || adapterFor(G.game.sport).oddsOnly) return;   // nothing to backtest: prices only
+            const ad = adapterFor(G.game.sport);
+            if (!tl.length || (ad.oddsOnly && !ad.hasLogs)) return;   // nothing to backtest: prices only
             const sport = G.game.sport, key = G.game[side].key;
-            checks.push(rosterFor(sport, key).then(roster => inSport(sport, a => { state.roster = roster || []; return a.runCheck(tl, key); }))
+            checks.push((ad.hasLogs ? Promise.resolve([]) : rosterFor(sport, key)).then(roster => inSport(sport, a => { state.roster = roster || []; return a.runCheck(tl, key); }))
                 .then(r => { G.teams[side] = { legs: tl, results: r }; })
                 .catch(e => { console.error('Check error:', e); G.teams[side] = { legs: tl, results: { error: 'Backtest failed.' } }; }));
         }));
@@ -1402,7 +1407,7 @@ function renderSlipSummaryCard(b) {
     if (s.mixed != null) stats.appendChild(el('div', 'stc-result-stat stc-result-stat-muted', `<div class="stc-result-stat-label">Each leg at its best book</div><div class="stc-result-stat-value">${fmtAmerican(s.mixed)}</div></div>`));
     // Historical estimate: product of every team's SGP hit rate (prop legs only).
     const teams = hitRateTeams(b);
-    const noBT = [...new Set(b.games.filter(G => adapterFor(G.game.sport).oddsOnly && G.legs.some(l => l.kind === 'prop')).map(G => adapterFor(G.game.sport).label))];
+    const noBT = [...new Set(b.games.filter(G => adapterFor(G.game.sport).oddsOnly && !adapterFor(G.game.sport).hasLogs && G.legs.some(l => l.kind === 'prop')).map(G => adapterFor(G.game.sport).label))];
     if (teams.length) {
         const prod = k => teams.reduce((p, t) => p * (Number(t.T.results.combined[k]) || 0) / 100, 1) * 100;
         const fmtPct = v => v >= 10 ? v.toFixed(1) + '%' : v >= 1 ? v.toFixed(2) + '%' : v >= 0.01 ? v.toFixed(3) + '%' : v > 0 ? `1 in ${Math.round(100 / v).toLocaleString()}` : '0%';
@@ -1481,7 +1486,7 @@ function renderGameResult(G, mixed, editable) {
         } else {
             right = `<div class="stc-odds-status">${escHtml(p.status === 'condition' ? p.note : p.status === 'dnp' ? 'Not priced' : (p.note || 'No market'))}</div>`;
         }
-        const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(adapterFor(l.sport).oddsOnly ? 'Prop' : (g[l.teamSide].code || g[l.teamSide].name))}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
+        const team = l.kind === 'prop' ? `<span class="stc-leg-team">${escHtml(adapterFor(l.sport).oddsOnly && !(adapterFor(l.sport).hasLogs && l.player && l.player.side) ? 'Prop' : (g[l.teamSide].code || g[l.teamSide].name))}</span>` : '<span class="stc-leg-team stc-leg-team-line">Line</span>';
         const note = (p.status === 'priced' && p.note) || p.status === 'dnp' ? `<div class="stc-odds-note">${escHtml(p.note)}</div>` : '';
         row.innerHTML = `<div class="stc-odds-leg-label">${team}${legText(l)}${note}</div><div class="stc-odds-leg-right">${right}</div>`;
         if (p.status === 'noline' && p.nearest?.length) {

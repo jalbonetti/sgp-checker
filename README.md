@@ -38,6 +38,10 @@ The tool is now a parlay builder across any games and sports, with same-game bac
 - **Price-only sports** (`oddsOnly/adapter.js`): Soccer, NCAAM and NCAAW have no game logs, so their legs get prices
   and EV % but no hit rate. Games come from `<Sport>GameOdds`, and a game's player list and props come from the props
   posted in `<Sport>PlayerPropOdds` (one list per game: those tables carry no player team). NCAAW is game lines only.
+- **Soccer hit rates** (`oddsOnly/soccerEngine.js`, 2026-12-15): soccer keeps the odds-table game and player lists, but
+  each player is matched to his club and ESPN identity from `SoccerPlayerClearances` (Team, Player ID, Log Team), his
+  legs are filed under that side, and they are backtested on `SoccerPlayerLogs` (the club's matches this season; Jul 1,
+  MLS Jan 1). A match counts only when the player got on the pitch. Recent = the club's last 5 matches.
 - Several sports stay loaded at once: each sport's fields are snapshotted after loading and swapped back in before any
   adapter call, and adapter calls run one at a time (`inSport` in `main.js`).
 

@@ -7,11 +7,15 @@
 //             so a game's players are listed together; the leg is filed under the home side internally)
 //   props   — only the prop types actually posted for that player; a prop posted as Yes/No is a Yes/No leg
 // NCAAW has no player-prop table, so it is game lines only.
+//
+// Soccer has game logs since 2026-12-15 (hasLogs): each player is matched to his side and his ESPN identity from
+// SoccerPlayerClearances, the slip files his legs under that side, and soccerEngine.js backtests them.
 
 import { CONFIG } from '../config.js';
+import { fetchIdentities, runSoccerCheck, SOCCER_RECENT_GAMES } from './soccerEngine.js';
 
 export const ODDS_ONLY_SPORTS = {
-    soccer: { label: 'Soccer', gameTable: 'SoccerGameOdds', propTable: 'SoccerPlayerPropOdds', league: true,
+    soccer: { label: 'Soccer', gameTable: 'SoccerGameOdds', propTable: 'SoccerPlayerPropOdds', league: true, hasLogs: true,
         propOrder: ['Anytime Goal Scorer', 'Shots on Target', 'Shots', 'Assists', 'To Receive a Card'] },
     ncaam: { label: 'NCAAM', gameTable: 'CBBallGameOdds', propTable: 'CBBallPlayerPropOdds', league: false,
         propOrder: ['Points', 'Rebounds', 'Assists', '3-Pointers', 'Pts + Rebs + Asts', 'Pts + Rebs', 'Pts + Asts', 'Rebs + Asts', 'Blocks', 'Steals', 'Blocks + Steals', 'Turnovers', 'Double Double', 'Triple Double'] },
@@ -55,6 +59,8 @@ export function makeOddsOnlyAdapter(sport, state) {
         label: S.label,
         oddsOnly: true,
         noProps: !S.propTable,
+        hasLogs: !!S.hasLogs,
+        ...(S.hasLogs ? { recentLabel: `Last ${SOCCER_RECENT_GAMES} Games` } : {}),
         teamNames: {},
         allProps: [],
         numericProps: [],
@@ -99,18 +105,38 @@ export function makeOddsOnlyAdapter(sport, state) {
                 pm.set(type, propDef(sport, type, yesNo || (pm.get(type) || {}).binary));
             });
             const order = t => { const i = S.propOrder.indexOf(t); return i < 0 ? 99 : i; };
-            return [...players.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, pm]) => ({
-                displayName: name, cleanName: name, isStarter: false, isBench: false, isInjured: false,
-                props: [...pm.values()].sort((a, b) => order(a.id) - order(b.id) || a.id.localeCompare(b.id)),
-            }));
+            let ids = new Map();
+            if (S.hasLogs) { try { ids = await fetchIdentities(gameKey); } catch (e) { console.warn('Soccer identities unavailable', e); } }
+            const [awayName, homeName] = String(gameKey).split(' @ ').map(x => x.trim());
+            return [...players.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([name, pm]) => {
+                const id = ids.get(name);
+                const side = id ? (id.team === awayName ? 'away' : id.team === homeName ? 'home' : null) : null;
+                return {
+                    displayName: name, cleanName: name, isStarter: false, isBench: false, isInjured: false,
+                    props: [...pm.values()].sort((a, b) => order(a.id) - order(b.id) || a.id.localeCompare(b.id)),
+                    ...(id ? { side, teamName: id.team, playerId: id.playerId, logTeam: id.logTeam } : {}),
+                };
+            });
         },
 
-        getRosterGroups(roster) { return { 'Players with props posted': roster }; },
+        // soccer: one list per side once the players are matched; the rest (no match history yet) after them
+        getRosterGroups(roster) {
+            if (!S.hasLogs || !roster.some(p => p.side)) return { 'Players with props posted': roster };
+            const g = {};
+            roster.filter(p => p.side).forEach(p => { (g[p.teamName] = g[p.teamName] || []).push(p); });
+            const rest = roster.filter(p => !p.side);
+            if (rest.length) g['No match history yet'] = rest;
+            return g;
+        },
+        sideForPlayer(p) { return S.hasLogs && p && p.side ? p.side : null; },
         getScopeOptionsForPlayer() { return []; },
         propsForPlayer(p) { return p && p.props ? p.props : []; },
         findPropDef(propId) { if (propId === 'none') return NONE; return propRegistry.get(`${sport}|${propId}`) || null; },
         isBinaryProp(def) { return !!(def && def.binary); },
         getDefaultDirection(def) { return def && def.binary ? 'yes' : 'gte'; },
-        async runCheck() { return { error: 'No game logs for this sport.' }; },
+        async runCheck(conditions) {
+            if (!S.hasLogs) return { error: 'No game logs for this sport.' };
+            return runSoccerCheck(conditions, (conditions[0] && conditions[0].game && conditions[0].game.tag) || '');
+        },
     };
 }
